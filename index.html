@@ -2,7 +2,7 @@
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Flappy.Code</title>
   <style>
     :root { color-scheme: dark; }
@@ -24,7 +24,10 @@
       border-radius: 10px;
       box-shadow: 0 10px 40px rgba(0,0,0,.45);
       background: #08101f;
-      touch-action: manipulation;
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
     }
     .hint {
       margin-top: 10px;
@@ -34,14 +37,38 @@
       text-align: center;
     }
     .hint b { color: #7df9ff; }
+    .btns {
+      display: flex;
+      gap: 10px;
+      justify-content: center;
+      margin-top: 10px;
+    }
+    .btns button {
+      flex: 1;
+      padding: 14px 12px;
+      font-size: 16px;
+      font-weight: bold;
+      color: #eaf6ff;
+      background: #13243a;
+      border: 2px solid #2bd9ff;
+      border-radius: 12px;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
+    }
+    .btns button:active { background: #1d3b5c; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <canvas id="game" width="440" height="680"></canvas>
+    <div class="btns">
+      <button id="btnShield" type="button">🛡️ درع</button>
+      <button id="btnPause" type="button">⏸️ إيقاف</button>
+    </div>
     <div class="hint">
-      <b>التحكم:</b> Space / Click / لمس = قفز وبداية. حرّك الماوس أو إصبعك للتحكم المباشر بالطائر.
-      <br><b>S</b> أو ضغطة مزدوجة = درع (Sonic Dash). <b>P</b> إيقاف مؤقت.
+      <b>الهاتف:</b> إصبعك يتحكم — اسحبه للأعلى/الأسفل لتحريك الطائر بسلاسة، ولمسة سريعة = قفز.
+      <br><b>الكمبيوتر:</b> Space = قفز، تحريك الماوس = تحكم مباشر. <b>S</b> = درع، <b>P</b> = إيقاف.
     </div>
   </div>
 
@@ -83,6 +110,8 @@
     codeBits: [],
     pointerY: null,
     pointerActive: false,
+    touching: false,
+    pointerKind: 'mouse',
     shieldUntil: 0,
     shieldCdUntil: 0,
     mirrorUntil: 0,
@@ -193,19 +222,54 @@
     }
   });
 
+  // Input: touch drag (smooth on phones) + mouse hover + quick tap = flap
+  let lastClientY = 0, tapStartT = 0, tapMoved = 0;
+
   canvas.addEventListener('pointerdown', (e) => {
-    const rect = canvas.getBoundingClientRect();
-    state.pointerY = (e.clientY - rect.top) * (H / rect.height);
-    state.pointerActive = true;
-    startOrFlap();
+    e.preventDefault();
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    state.pointerKind = e.pointerType || 'mouse';
+    if (!state.started || state.gameOver || state.paused) startOrFlap();
+    state.touching = true;
+    lastClientY = e.clientY;
+    tapStartT = performance.now();
+    tapMoved = 0;
   });
+
   canvas.addEventListener('pointermove', (e) => {
     const rect = canvas.getBoundingClientRect();
-    state.pointerY = (e.clientY - rect.top) * (H / rect.height);
-    state.pointerActive = true;
+    if (state.touching && state.pointerKind !== 'mouse') {
+      // Relative drag: your finger moves the bird smoothly (like the hand sensor)
+      const dy = (e.clientY - lastClientY) * (H / rect.height);
+      lastClientY = e.clientY;
+      tapMoved += Math.abs(dy);
+      let ny = state.birdY + dy;
+      if (now() < state.mirrorUntil) ny = state.birdY - dy; // mirror mode inverts
+      state.birdY = clamp(ny, state.birdR + 12, H - GROUND_H - state.birdR - 12);
+      state.birdV = 0;
+    } else if (state.pointerKind === 'mouse') {
+      state.pointerY = (e.clientY - rect.top) * (H / rect.height);
+      state.pointerActive = true;
+    }
   });
-  canvas.addEventListener('pointerleave', () => { state.pointerActive = false; });
+
+  function endPointer() {
+    if (!state.touching) return;
+    state.touching = false;
+    const quick = (performance.now() - tapStartT) < 320 && tapMoved < 20;
+    if (quick) startOrFlap(); // quick tap = flap
+    if (state.pointerKind === 'mouse') state.pointerActive = false;
+  }
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+  canvas.addEventListener('pointerleave', (e) => {
+    if ((e.pointerType || 'mouse') === 'mouse') { state.pointerActive = false; state.touching = false; }
+  });
   canvas.addEventListener('dblclick', (e) => { e.preventDefault(); activateShield(); });
+
+  // Big touch-friendly buttons
+  document.getElementById('btnShield').addEventListener('pointerdown', (e) => { e.preventDefault(); activateShield(); });
+  document.getElementById('btnPause').addEventListener('pointerdown', (e) => { e.preventDefault(); togglePause(); });
 
   function currentSpeed(){
     let speed = diff().pipeSpeed;
@@ -262,8 +326,11 @@
 
     state.birdR = activeRadius();
 
-    // control: pointer gives hand-like control
-    if (state.pointerActive && state.pointerY != null) {
+    // control: touch uses direct drag (smooth), mouse uses hover position
+    if (state.touching && state.pointerKind !== 'mouse') {
+      // bird position is updated directly in pointermove; no gravity while finger is down
+      state.birdV = 0;
+    } else if (state.pointerActive && state.pointerY != null) {
       let target = clamp(state.pointerY, state.birdR+12, H-GROUND_H-state.birdR-12);
       if (n < state.mirrorUntil) {
         // invert around center
