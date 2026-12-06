@@ -1,1085 +1,1330 @@
-<!doctype html>
-<html lang="ar" dir="rtl">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Flappy.Code</title>
-  <style>
-    :root { color-scheme: dark; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      background: #0a1020;
-      font-family: Tahoma, Arial, sans-serif;
-      color: #eaf6ff;
+import json
+import math
+import random
+import threading
+import time
+import tkinter as tk
+from collections import deque
+from pathlib import Path
+
+# pyserial is used to read distance from Arduino (ultrasonic sensor).
+# If serial is not available, the game falls back to keyboard/mouse control.
+try:
+    import serial  # type: ignore
+    from serial.tools import list_ports  # type: ignore
+except Exception:
+    serial = None
+    list_ports = None
+
+try:
+    import winsound
+except Exception:
+    winsound = None
+
+
+# -----------------------------
+# Paths / persistence
+# -----------------------------
+APP_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = APP_DIR / "config.json"
+
+
+def load_config():
+    default = {
+        "high_score": 0,
+        "serial_port": None,  # null = auto-detect
+        "dist_min_cm": 5,
+        "dist_max_cm": 35,
+        "smoothing": 5,  # moving average window
+        "difficulty": "Normal",
     }
-    .wrap { width: min(96vw, 460px); }
-    canvas {
-      width: 100%;
-      height: auto;
-      display: block;
-      border: 2px solid #2bd9ff;
-      border-radius: 10px;
-      box-shadow: 0 10px 40px rgba(0,0,0,.45);
-      background: #08101f;
-      touch-action: none;
-      -webkit-user-select: none;
-      user-select: none;
-      -webkit-tap-highlight-color: transparent;
-    }
-    .hint {
-      margin-top: 10px;
-      font-size: 13px;
-      line-height: 1.6;
-      color: #b8d7ff;
-      text-align: center;
-    }
-    .hint b { color: #7df9ff; }
-    .btns {
-      display: flex;
-      gap: 10px;
-      justify-content: center;
-      margin-top: 10px;
-    }
-    .btns button {
-      flex: 1;
-      padding: 14px 12px;
-      font-size: 16px;
-      font-weight: bold;
-      color: #eaf6ff;
-      background: #13243a;
-      border: 2px solid #2bd9ff;
-      border-radius: 12px;
-      cursor: pointer;
-      -webkit-tap-highlight-color: transparent;
-      touch-action: manipulation;
-    }
-    .btns button:active { background: #1d3b5c; }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <canvas id="game" width="440" height="680"></canvas>
-    <div class="btns">
-      <button id="btnShield" type="button">🛡️ درع</button>
-      <button id="btnPause" type="button">⏸️ إيقاف</button>
-      <button id="btnDiff" type="button">🔁 متوسط</button>
-    </div>
-    <div class="hint">
-      <b>الهاتف:</b> إصبعك يتحكم — اسحبه للأعلى/الأسفل لتحريك الطائر بسلاسة، ولمسة سريعة = قفز.
-      <br><b>الكمبيوتر:</b> Space = قفز، تحريك الماوس = تحكم مباشر. <b>S</b> = درع، <b>P</b> = إيقاف.
-    </div>
-  </div>
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                default.update(data)
+        except Exception:
+            pass
+    return default
 
-<script>
-(() => {
-  const canvas = document.getElementById('game');
-  const ctx = canvas.getContext('2d');
-  const W = canvas.width;
-  const H = canvas.height;
-  const GROUND_H = 96;
-  const BIRD_X = 110;
-  const BASE_R = 16;
-  // Win screen button rectangles
-  const WIN_BTN_REPLAY = {x:70, y:340, w:W-140, h:46};
-  const WIN_BTN_ENDLESS = {x:70, y:400, w:W-140, h:46};
 
-  const DIFFS = {
-    Easy:   { pipeSpeed: 2.4, gap: 200, spawn: 1750, label: 'سهل' },
-    Normal: { pipeSpeed: 3.0, gap: 170, spawn: 1500, label: 'متوسط' },
-    Hard:   { pipeSpeed: 3.7, gap: 145, spawn: 1300, label: 'صعب' },
-  };
+def save_config(cfg):
+    try:
+        CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
-  let diffName = 'Normal';
-  let highScore = Number(localStorage.getItem('flappy_code_highscore') || 0);
 
-  // Bird sprite (uploaded as bird.jpg next to index.html)
-  const birdImg = new Image();
-  birdImg.src = 'bird.jpg';
-  let birdImgReady = false;
-  birdImg.onload = () => { birdImgReady = true; };
-  birdImg.onerror = () => { birdImgReady = false; };
+# -----------------------------
+# Game settings
+# -----------------------------
+WIDTH = 440
+HEIGHT = 680
+GROUND_HEIGHT = 96
 
-  const state = {
-    started: false,
-    paused: false,
-    gameOver: false,
-    score: 0,
-    level: 1,
-    t: 0,
-    lastTs: 0,
-    spawnTimer: 0,
-    birdY: H / 2,
-    birdV: 0,
-    birdR: BASE_R,
-    pipes: [],
-    obstacles: [],
-    lasers: [],
-    pickups: [],
-    codeBits: [],
-    pointerY: null,
-    pointerActive: false,
-    touching: false,
-    pointerKind: 'mouse',
-    shieldUntil: 0,
-    shieldCdUntil: 0,
-    mirrorUntil: 0,
-    mirrorTriggered: false,
-    blackoutUntil: 0,
-    blackoutCdUntil: 0,
-    slowUntil: 0,
-    fastUntil: 0,
-    growUntil: 0,
-    shrinkUntil: 0,
-    flash: '',
-    flashUntil: 0,
-    eraIndex: 0,
-    eraChangeAt: 0,
-    nextObstacleAt: 0,
-    nextLaserAt: 0,
-    // final boss / ending
-    finalBoss: false,
-    finalBossTriggered: false,
-    finalBossUntil: 0,
-    coreHits: 0,
-    coreInvulUntil: 0,
-    coreShots: [],
-    nextShotAt: 0,
-    won: false,
-    endless: false,
-    gameOverRealAt: 0,
-  };
+GRAVITY = 0.45
+FLAP_STRENGTH = -8.2
+PIPE_WIDTH = 74
+FRAME_MS = 16  # ~60 FPS
 
-  function now() { return performance.now() / 1000; }
-  function clamp(v,a,b){ return Math.max(a, Math.min(b,v)); }
-  function rand(a,b){ return Math.random()*(b-a)+a; }
-  function choice(arr){ return arr[Math.floor(Math.random()*arr.length)]; }
+BIRD_X = 110
+BIRD_R = 16
 
-  function reset(started=false){
-    state.started = started;
-    state.paused = false;
-    state.gameOver = false;
-    state.score = 0;
-    state.level = 1;
-    state.t = 0;
-    state.spawnTimer = 0;
-    state.birdY = H/2;
-    state.birdV = 0;
-    state.birdR = BASE_R;
-    state.pipes = [];
-    state.obstacles = [];
-    state.lasers = [];
-    state.pickups = [];
-    state.shieldUntil = 0; state.shieldCdUntil = 0;
-    state.mirrorUntil = 0; state.mirrorTriggered = false;
-    state.blackoutUntil = 0; state.blackoutCdUntil = 0;
-    state.slowUntil = 0; state.fastUntil = 0;
-    state.growUntil = 0; state.shrinkUntil = 0;
-    state.flash=''; state.flashUntil=0;
-    state.eraIndex=0; state.eraChangeAt=0; state.nextObstacleAt=0; state.nextLaserAt=0;
-    state.finalBoss=false; state.finalBossTriggered=false; state.finalBossUntil=0;
-    state.coreHits=0; state.coreInvulUntil=0; state.coreShots=[]; state.nextShotAt=0;
-    state.won=false; state.endless=false; state.gameOverRealAt=0;
-    state.codeBits = Array.from({length:18}, () => newCodeBit());
-    state.pipes.push(makePipe(WIDTH_START()));
-  }
-  function WIDTH_START(){ return W + 160; }
+SERIAL_BAUD = 9600
+SENSOR_TIMEOUT_S = 1.0
 
-  function newCodeBit(){
-    const symbols = ["{ }","</>","01","if()","while","!=","=>","def","++","var","&&","0xA","for()"];
-    return {x:rand(0,W), y:rand(20,H-GROUND_H-40), s:rand(0.2,0.8), text:choice(symbols), size:choice([10,11,12,13])};
-  }
+DIFFICULTIES = {
+    "Easy": {"pipe_speed": 2.6, "pipe_gap": 200, "spawn_ms": 1750, "label": "سهل"},
+    "Normal": {"pipe_speed": 3.2, "pipe_gap": 170, "spawn_ms": 1500, "label": "متوسط"},
+    "Hard": {"pipe_speed": 3.9, "pipe_gap": 145, "spawn_ms": 1300, "label": "صعب"},
+}
 
-  function diff(){ return DIFFS[diffName]; }
-  function levelForScore(s){ return s>=50?3:(s>=25?2:1); }
-  function eraName(){ return ["PREHISTORIC","CYBER CITY","SPACE"][state.eraIndex % 3]; }
+# Theme colors
+NIGHT_TOP = "#070B1A"
+NIGHT_BOTTOM = "#162A52"
+DAY_TOP = "#2B7BBB"
+DAY_BOTTOM = "#A9D8FF"
+GROUND = "#101722"
+GROUND_DARK = "#0A0F17"
+GROUND_ACCENT = "#00D4FF"
+TEXT = "#EAF6FF"
 
-  function showFlash(msg, sec=1.4){ state.flash = msg; state.flashUntil = state.t + sec; }
 
-  function makePipe(x){
-    let gap = diff().gap;
-    if (state.level===1) gap = Math.max(120, gap - Math.min(28, state.score*1.2));
-    const margin = 115;
-    const minY = margin + gap/2;
-    const maxY = H - GROUND_H - margin - gap/2;
-    const gapY = rand(minY, maxY);
-    let kind='normal', moving=false, breathe=false;
-    if (state.score>=15 && Math.random()<0.45) moving=true;
-    if (state.score>=15 && Math.random()<0.25) breathe=true;
-    if (state.score>=5 && Math.random()<0.22) { kind='glitch'; moving=false; breathe=false; }
-    const p = {x, gapY, baseGapY:gapY, gap, baseGap:gap, passed:false, kind, moving, breathe, phase:rand(0,Math.PI*2)};
-    if (kind==='normal' && Math.random()<0.35) {
-      state.pickups.push({x:x+37, y:gapY, type:choice(['slow','fast','shrink','grow','shield']), taken:false, phase:rand(0,Math.PI*2)});
-    }
-    return p;
-  }
+def clamp(value, low, high):
+    return max(low, min(high, value))
 
-  function startOrFlap(){
-    if (state.won) return;
-    if (!state.started) { reset(true); state.birdV = -7.8; return; }
-    if (state.gameOver) {
-      // short delay so a lingering touch doesn't instantly restart
-      if (performance.now() - state.gameOverRealAt < 450) return;
-      reset(true); state.birdV = -7.8; return;
-    }
-    if (state.paused) { state.paused=false; return; }
-    // flap fallback
-    state.birdV = -7.8;
-  }
 
-  function enterEndless(){
-    state.won = false;
-    state.endless = true;
-    state.finalBoss = false;
-    state.coreShots = [];
-    state.obstacles = [];
-    state.pickups = [];
-    state.nextObstacleAt = state.t + 0.8;
-    state.eraChangeAt = state.t + 6;
-    showFlash('ENDLESS MODE!', 1.5);
-  }
+def lerp(a, b, t):
+    return a + (b - a) * t
 
-  function togglePause(){
-    if (!state.started || state.gameOver || state.won) return;
-    state.paused = !state.paused;
-  }
 
-  function cycleDifficulty(){
-    const keys = Object.keys(DIFFS);
-    diffName = keys[(keys.indexOf(diffName)+1)%keys.length];
-    showFlash('Difficulty: '+diffName, 1);
-  }
+def lerp_color(c1, c2, t):
+    t = clamp(t, 0.0, 1.0)
+    r = int(lerp(int(c1[1:3], 16), int(c2[1:3], 16), t))
+    g = int(lerp(int(c1[3:5], 16), int(c2[3:5], 16), t))
+    b = int(lerp(int(c1[5:7], 16), int(c2[5:7], 16), t))
+    return f"#{r:02x}{g:02x}{b:02x}"
 
-  function activateShield(){
-    if (!state.started || state.paused || state.gameOver || state.won) return;
-    const n = state.t;
-    if (n < state.shieldCdUntil || n < state.shieldUntil) return;
-    state.shieldUntil = n + 1.0;
-    state.shieldCdUntil = n + 4.0;
-    showFlash('SONIC SHIELD!', 0.8);
-  }
 
-  // Input
-  window.addEventListener('keydown', (e) => {
-    if (state.won) {
-      if (e.code === 'Space' || e.code === 'Enter' || e.key === 'r' || e.key === 'R') { e.preventDefault(); reset(true); state.birdV = -7.8; }
-      if (e.key === 'e' || e.key === 'E') enterEndless();
-      return;
-    }
-    if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); startOrFlap(); }
-    if (e.key === 'p' || e.key === 'P') togglePause();
-    if (e.key === 's' || e.key === 'S') activateShield();
-    if (e.key === 'd' || e.key === 'D') cycleDifficulty();
-  });
+def play_sound(kind):
+    """Play short sounds without blocking the game."""
+    if winsound is None:
+        return
 
-  // Input: touch drag (smooth on phones) + mouse hover + quick tap = flap
-  let lastClientY = 0, tapStartT = 0, tapMoved = 0, skipReleaseFlap = false;
+    def _run():
+        try:
+            if kind == "score":
+                winsound.Beep(1200, 70)
+            elif kind == "game_over":
+                winsound.Beep(220, 260)
+            elif kind == "start":
+                winsound.Beep(800, 80)
+            elif kind == "pause":
+                winsound.Beep(500, 80)
+            elif kind == "power":
+                winsound.Beep(1500, 90)
+            elif kind == "shield":
+                winsound.Beep(980, 70)
+            elif kind == "boss":
+                winsound.Beep(360, 140)
+        except Exception:
+            pass
 
-  function canvasPoint(e){
-    const rect = canvas.getBoundingClientRect();
-    return {
-      x: (e.clientX - rect.left) * (W / rect.width),
-      y: (e.clientY - rect.top) * (H / rect.height),
-    };
-  }
+    threading.Thread(target=_run, daemon=True).start()
 
-  canvas.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
-    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
-    state.pointerKind = e.pointerType || 'mouse';
 
-    // win screen: tap buttons only
-    if (state.won) {
-      const p = canvasPoint(e);
-      const inB = (b) => p.x>=b.x && p.x<=b.x+b.w && p.y>=b.y && p.y<=b.y+b.h;
-      if (inB(WIN_BTN_REPLAY)) { reset(true); state.birdV = -7.8; }
-      else if (inB(WIN_BTN_ENDLESS)) enterEndless();
-      return;
-    }
+class UltrasonicReader:
+    """Reads distance values (cm) from Arduino over serial in a background thread."""
 
-    const wasInactive = (!state.started || state.gameOver || state.paused);
-    if (wasInactive) startOrFlap();
-    skipReleaseFlap = wasInactive; // don't flap again on release of the starting tap
-    state.touching = true;
-    lastClientY = e.clientY;
-    tapStartT = performance.now();
-    tapMoved = 0;
-  });
+    def __init__(self, port=None, baud=9600, smoothing=5):
+        self.port = port
+        self.baud = baud
+        self.distance_cm = None
+        self.raw_distance_cm = None
+        self.last_update = 0.0
+        self.status = "Sensor: not connected (keyboard fallback)"
+        self._stop = False
+        self._samples = deque(maxlen=max(1, int(smoothing)))
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
 
-  canvas.addEventListener('pointermove', (e) => {
-    const rect = canvas.getBoundingClientRect();
-    if (state.touching && state.pointerKind !== 'mouse') {
-      // Relative drag: your finger moves the bird smoothly (like the hand sensor)
-      const dy = (e.clientY - lastClientY) * (H / rect.height);
-      lastClientY = e.clientY;
-      tapMoved += Math.abs(dy);
-      let ny = state.birdY + dy;
-      if (now() < state.mirrorUntil) ny = state.birdY - dy; // mirror mode inverts
-      state.birdY = clamp(ny, state.birdR + 12, H - GROUND_H - state.birdR - 12);
-      state.birdV = 0;
-    } else if (state.pointerKind === 'mouse') {
-      state.pointerY = (e.clientY - rect.top) * (H / rect.height);
-      state.pointerActive = true;
-    }
-  });
+    def set_smoothing(self, n):
+        with self._lock:
+            n = max(1, min(15, int(n)))
+            old = list(self._samples)
+            self._samples = deque(old[-n:], maxlen=n)
 
-  function endPointer() {
-    if (!state.touching) return;
-    state.touching = false;
-    const quick = (performance.now() - tapStartT) < 320 && tapMoved < 20;
-    if (quick && !skipReleaseFlap && !state.won) startOrFlap(); // quick tap = flap
-    skipReleaseFlap = false;
-    if (state.pointerKind === 'mouse') state.pointerActive = false;
-  }
-  canvas.addEventListener('pointerup', endPointer);
-  canvas.addEventListener('pointercancel', endPointer);
-  canvas.addEventListener('pointerleave', (e) => {
-    if ((e.pointerType || 'mouse') === 'mouse') { state.pointerActive = false; state.touching = false; }
-  });
-  canvas.addEventListener('dblclick', (e) => { e.preventDefault(); activateShield(); });
+    def stop(self):
+        self._stop = True
 
-  // Big touch-friendly buttons
-  document.getElementById('btnShield').addEventListener('pointerdown', (e) => { e.preventDefault(); activateShield(); });
-  document.getElementById('btnPause').addEventListener('pointerdown', (e) => { e.preventDefault(); togglePause(); });
-  document.getElementById('btnDiff').addEventListener('pointerdown', (e) => { e.preventDefault(); cycleDifficulty(); });
+    def has_recent_data(self):
+        return (
+            self.distance_cm is not None
+            and (time.time() - self.last_update) <= SENSOR_TIMEOUT_S
+        )
 
-  function currentSpeed(){
-    let speed = diff().pipeSpeed;
-    if (state.level===1) speed += Math.min(1.4, state.score*0.04);
-    if (state.t < state.fastUntil) speed *= 1.7;
-    else if (state.t < state.slowUntil) speed *= 0.55;
-    return speed;
-  }
+    def _auto_detect_port(self):
+        if list_ports is None:
+            return None
+        ports = list(list_ports.comports())
+        if not ports:
+            return None
+        for p in ports:
+            text = f"{p.description} {p.hwid}".lower()
+            if "arduino" in text or "ch340" in text or "usb serial" in text or "usb-serial" in text:
+                return p.device
+        return ports[0].device
 
-  function activeRadius(){
-    if (state.t < state.growUntil) return BASE_R + 8;
-    if (state.t < state.shrinkUntil) return Math.max(9, BASE_R - 5);
-    return BASE_R;
-  }
+    def _run(self):
+        if serial is None:
+            self.status = "Sensor: pyserial not available (keyboard fallback)"
+            return
 
-  function applyPickup(type){
-    const n=state.t;
-    if (type==='slow'){ state.slowUntil=n+5; state.fastUntil=0; showFlash('SLOW MOTION'); }
-    else if (type==='fast'){ state.fastUntil=n+5; state.slowUntil=0; showFlash('FAST MODE'); }
-    else if (type==='shrink'){ state.shrinkUntil=n+6; state.growUntil=0; showFlash('MINI MODE'); }
-    else if (type==='grow'){ state.growUntil=n+5; state.shrinkUntil=0; showFlash('MEGA MODE'); }
-    else if (type==='shield'){
-      state.shieldCdUntil = 0; // pickup always activates, even during cooldown
-      activateShield();
-      if (state.t < state.shieldUntil) showFlash('SHIELD READY',0.8);
-      else showFlash('SHIELD FAILED',0.8);
-    }
-  }
+        while not self._stop:
+            port = self.port or self._auto_detect_port()
+            if not port:
+                self.status = "Sensor: no COM port found (keyboard fallback)"
+                time.sleep(1.0)
+                continue
 
-  function awardPass(){
-    state.score += 1;
-    if (state.score > highScore) { highScore = state.score; localStorage.setItem('flappy_code_highscore', String(highScore)); }
-  }
+            try:
+                self.status = f"Sensor: connecting to {port}..."
+                with serial.Serial(port, self.baud, timeout=1) as ser:
+                    self.status = f"Sensor: connected on {port}"
+                    time.sleep(2.0)  # Arduino resets on serial open
+                    while not self._stop:
+                        line = ser.readline().decode("utf-8", errors="ignore").strip()
+                        if not line:
+                            continue
+                        try:
+                            value = float(line.split()[0])
+                        except ValueError:
+                            continue
+                        if 0 < value < 500:
+                            with self._lock:
+                                self.raw_distance_cm = value
+                                self._samples.append(value)
+                                filtered = sum(self._samples) / len(self._samples)
+                            self.distance_cm = filtered
+                            self.last_update = time.time()
+                            self.status = f"Sensor: {filtered:.1f} cm (raw {value:.0f}) on {port}"
+            except Exception:
+                self.status = f"Sensor: cannot open {port} (keyboard fallback)"
+                time.sleep(1.5)
 
-  function triggerGameOver(){
-    if (state.gameOver || state.won) return;
-    state.gameOver = true;
-    state.gameOverRealAt = performance.now();
-    state.flash = ''; state.flashUntil = 0;
-    if (state.score > highScore) { highScore = state.score; localStorage.setItem('flappy_code_highscore', String(highScore)); }
-  }
 
-  function enterLevel(lvl){
-    state.level = lvl;
-    if (lvl===2){
-      state.pipes=[]; state.pickups=[]; state.obstacles=[]; state.lasers=[]; state.nextLaserAt = state.t+0.8;
-      showFlash('LEVEL 2: DRONE ZONE!', 2);
-    } else if (lvl===3){
-      state.pipes=[]; state.pickups=[]; state.lasers=[]; state.obstacles=[];
-      state.eraIndex=0; state.eraChangeAt=state.t+6; state.nextObstacleAt=state.t+1;
-      showFlash('LEVEL 3: TIME ERAS!', 2);
-    }
-  }
+class FlappyBirdApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Flappy Bird - Ultrasonic Neon Edition")
+        self.root.resizable(False, False)
 
-  function update(dt){
-    if (!state.started || state.paused || state.gameOver || state.won) return;
-    state.t += dt;
-    const n = state.t;
-    const step = dt * 60; // frame-rate normalization (60fps baseline)
+        self.canvas = tk.Canvas(root, width=WIDTH, height=HEIGHT, bg=NIGHT_TOP, highlightthickness=0)
+        self.canvas.pack()
 
-    const newLevel = levelForScore(state.score);
-    if (newLevel !== state.level) enterLevel(newLevel);
+        # Config
+        self.cfg = load_config()
+        self.difficulty_name = self.cfg.get("difficulty", "Normal")
+        if self.difficulty_name not in DIFFICULTIES:
+            self.difficulty_name = "Normal"
+        self.high_score = int(self.cfg.get("high_score", 0))
+        self.dist_min_cm = float(self.cfg.get("dist_min_cm", 5))
+        self.dist_max_cm = float(self.cfg.get("dist_max_cm", 35))
+        self.smoothing = int(self.cfg.get("smoothing", 5))
+        if self.dist_max_cm <= self.dist_min_cm + 2:
+            self.dist_min_cm, self.dist_max_cm = 5.0, 35.0
 
-    // surprises (all timers use state.t, so pause freezes them)
-    if (state.score >= 10 && !state.mirrorTriggered){ state.mirrorTriggered=true; state.mirrorUntil=n+5; showFlash('MIRROR MODE! الحركة انعكست',2); }
-    if (state.level===1 && state.score>=8 && n>=state.blackoutUntil && n>=state.blackoutCdUntil && Math.random()<0.0008){
-      state.blackoutUntil=n+4.5;
-      state.blackoutCdUntil=n+4.5+15; // 15s cooldown after it ends
-      showFlash('RADAR BLACKOUT!',1.8);
-    }
-    // final boss at score 75 in level 3
-    if (state.level===3 && !state.endless && !state.finalBoss && !state.finalBossTriggered && state.score>=75){
-      startFinalBoss();
-    }
+        # Input bindings
+        self.root.bind("<space>", self.on_flap_or_start)
+        self.root.bind("<Up>", self.on_flap_or_start)
+        self.root.bind("<Button-1>", self.on_flap_or_start)
+        self.root.bind("<r>", self.on_reset)
+        self.root.bind("<R>", self.on_reset)
+        self.root.bind("<p>", self.on_pause_toggle)
+        self.root.bind("<P>", self.on_pause_toggle)
+        self.root.bind("<d>", self.on_cycle_difficulty)
+        self.root.bind("<D>", self.on_cycle_difficulty)
+        self.root.bind("<c>", self.on_calibrate)
+        self.root.bind("<C>", self.on_calibrate)
+        self.root.bind("<plus>", self.on_smoothing_up)
+        self.root.bind("<equal>", self.on_smoothing_up)
+        self.root.bind("<minus>", self.on_smoothing_down)
+        self.root.bind("<Escape>", self.on_exit)
 
-    state.birdR = activeRadius();
+        self.sensor = UltrasonicReader(
+            port=self.cfg.get("serial_port"),
+            baud=SERIAL_BAUD,
+            smoothing=self.smoothing,
+        )
 
-    // control: touch uses direct drag (smooth), mouse uses hover position
-    if (state.touching && state.pointerKind !== 'mouse') {
-      // bird position is updated directly in pointermove; no gravity while finger is down
-      state.birdV = 0;
-    } else if (state.pointerActive && state.pointerY != null) {
-      let target = clamp(state.pointerY, state.birdR+12, H-GROUND_H-state.birdR-12);
-      if (n < state.mirrorUntil) {
-        // invert around center
-        const top = state.birdR+12, bottom = H-GROUND_H-state.birdR-12;
-        const ratio = (target-top)/(bottom-top);
-        target = top + (1-ratio)*(bottom-top);
-      }
-      const alpha = 1 - Math.pow(0.8, step); // 0.2/frame @60fps, frame-rate independent
-      state.birdY += (target - state.birdY) * alpha;
-      state.birdV = 0;
-    } else {
-      state.birdV += 0.45 * step;
-      state.birdY += state.birdV * step;
-    }
+        # Calibration state
+        self.calibrating = False
+        self.calibration_step = 0  # 1=close, 2=far
+        self.calibration_message = ""
 
-    // code bits
-    for (const bit of state.codeBits){
-      bit.x -= bit.s * step;
-      if (bit.x < -50){ bit.x = W+rand(10,80); bit.y=rand(20,H-GROUND_H-40); }
-    }
+        # Runtime state
+        self.running = True
+        self.paused = False
+        self.reset(started=False)
+        self.tick()
+        self.schedule_spawn()
 
-    if (state.level===1) updateLevel1(step);
-    else if (state.level===2) updateLevel2();
-    else updateLevel3(step);
+    @property
+    def diff(self):
+        return DIFFICULTIES[self.difficulty_name]
 
-    // bounds
-    if (state.birdY - state.birdR <= 0) { state.birdY = state.birdR; triggerGameOver(); }
-    if (state.birdY + state.birdR >= H-GROUND_H) { state.birdY = H-GROUND_H-state.birdR; triggerGameOver(); }
-  }
+    @property
+    def now(self):
+        return time.time()
 
-  function updateLevel1(step){
-    const speed = currentSpeed();
-    state.spawnTimer -= step*(1000/60);
-    const spawnMs = state.t < state.fastUntil ? diff().spawn*0.7 : (state.t<state.slowUntil? diff().spawn*1.35 : diff().spawn);
-    if (state.spawnTimer <= 0){
-      if (!state.pipes.length || state.pipes[state.pipes.length-1].x < W-240) state.pipes.push(makePipe(W+30));
-      state.spawnTimer = spawnMs;
-    }
+    def save_settings(self):
+        self.cfg["high_score"] = self.high_score
+        self.cfg["serial_port"] = self.cfg.get("serial_port", None)
+        self.cfg["dist_min_cm"] = round(self.dist_min_cm, 2)
+        self.cfg["dist_max_cm"] = round(self.dist_max_cm, 2)
+        self.cfg["smoothing"] = int(self.smoothing)
+        self.cfg["difficulty"] = self.difficulty_name
+        save_config(self.cfg)
 
-    for (const p of state.pipes){
-      p.x -= speed * step;
-      if (p.moving) p.gapY = p.baseGapY + Math.sin(state.t*2.0 + p.phase) * 38;
-      if (p.breathe) p.gap = p.baseGap + Math.sin(state.t*2.4 + p.phase) * 18;
-    }
-    for (const pk of state.pickups){ pk.x -= speed * step; pk.y += Math.sin(state.t*3 + pk.phase)*0.5*step; }
+    def reset(self, started=False):
+        self.bird_y = HEIGHT // 2
+        self.bird_v = 0.0
+        self.bird_r = BIRD_R
+        self.pipes = []
+        self.pickups = []
+        self.obstacles = []  # level 3 random obstacles
+        self.score = 0
+        self.started = started
+        self.game_over = False
+        self.paused = False
+        self.world_time = 0.0
 
-    for (const p of state.pipes){
-      const right = p.x + 74;
-      if (!p.passed && right < BIRD_X - state.birdR){
-        p.passed = true;
-        if (p.kind==='glitch'){ state.score += 3; showFlash('GLITCH BONUS +3!', 1); }
-        else { awardPass(); }
-        if (state.score > highScore) { highScore = state.score; localStorage.setItem('flappy_code_highscore', String(highScore)); }
-      }
-    }
+        # Effects
+        self.mirror_until = 0.0
+        self.mirror_triggered = False
+        self.shield_until = 0.0
+        self.shield_cooldown_until = 0.0
+        self.blackout_until = 0.0
+        self.slow_until = 0.0
+        self.fast_until = 0.0
+        self.shrink_until = 0.0
+        self.grow_until = 0.0
+        self.flash_message = ""
+        self.flash_until = 0.0
 
-    // pickup collision
-    for (const pk of state.pickups){
-      if (pk.taken) continue;
-      const dx=BIRD_X-pk.x, dy=state.birdY-pk.y;
-      if (Math.sqrt(dx*dx+dy*dy) < state.birdR + 16){ pk.taken=true; applyPickup(pk.type); }
-    }
+        # Level / boss
+        self.level = 1
+        self.boss_active = False
+        self.boss_until = 0.0
+        self.boss_triggered = False
+        self.boss_x = WIDTH - 90
+        self.boss_y = HEIGHT // 2
+        self.boss_lasers = []  # dict: y, born, duration, scored
+        self.next_laser_at = 0.0
 
-    // pipe collision
-    const bl = BIRD_X - state.birdR*0.85, br = BIRD_X + state.birdR*0.85;
-    const bt = state.birdY - state.birdR*0.85, bb = state.birdY + state.birdR*0.85;
-    for (const p of state.pipes){
-      const px1=p.x, px2=p.x+74;
-      const gapTop = p.gapY - p.gap/2;
-      const gapBottom = p.gapY + p.gap/2;
-      const overlap = br>px1 && bl<px2;
-      if (!overlap) continue;
-      if (p.kind==='glitch') continue;
-      if (bt < gapTop || bb > gapBottom){
-        if (state.t < state.shieldUntil){ p.x = -9999; showFlash('PIPE SMASH!',0.6); continue; }
-        triggerGameOver(); return;
-      }
-    }
+        # Level 3 era/obstacles
+        self.era_index = 0
+        self.era_change_at = 0.0
+        self.next_obstacle_at = 0.0
 
-    state.pipes = state.pipes.filter(p=>p.x>-120);
-    state.pickups = state.pickups.filter(p=>!p.taken && p.x>-60);
-  }
+        # Floating code symbols
+        self.code_bits = []
+        for _ in range(18):
+            self.code_bits.append(self._new_code_bit(random_y=True))
 
-  function updateLevel2(){
-    const n = state.t;
-    if (n >= state.nextLaserAt){
-      state.lasers.push({y: rand(90, H-GROUND_H-90), born:n, duration:1.2, scored:false});
-      const gap = Math.max(0.35, 0.85 - (state.score-25)*0.01);
-      state.nextLaserAt = n + rand(gap, gap+0.35);
-    }
-    for (const l of state.lasers){
-      const age = n - l.born;
-      if (!l.scored && age > 0.95){ l.scored=true; awardPass(); }
-    }
-    state.lasers = state.lasers.filter(l => n-l.born < l.duration);
-    const bt = state.birdY - state.birdR*0.85, bb = state.birdY + state.birdR*0.85;
-    for (const l of state.lasers){
-      const age = n - l.born;
-      if (age > 0.45){
-        if (bb > l.y-7 && bt < l.y+7){
-          if (n < state.shieldUntil) continue;
-          triggerGameOver(); return;
+        self.pipes.append(self.make_pipe(WIDTH + 160))
+        if started and not self.sensor.has_recent_data():
+            self.bird_v = FLAP_STRENGTH
+
+    def _new_code_bit(self, random_y=False):
+        symbols = ["{ }", "</>", "01", "if()", "while", "!=", "=>", "def", "++", "var", "&&", "0xA"]
+        return {
+            "x": random.uniform(0, WIDTH),
+            "y": random.uniform(20, HEIGHT - GROUND_HEIGHT - 40) if random_y else random.uniform(20, HEIGHT - GROUND_HEIGHT - 40),
+            "speed": random.uniform(0.2, 0.8),
+            "text": random.choice(symbols),
+            "size": random.choice([9, 10, 11, 12]),
+            "alpha_phase": random.uniform(0, math.pi * 2),
         }
-      }
-    }
-  }
 
-  // ---------- Level 3: era-based mechanics (very different from level 1) ----------
-  function spawnEraObstacle(){
-    const era = eraName();
-    if (era === 'PREHISTORIC') {
-      // Meteor storm: rocks fall from the sky (vertical danger)
-      if (Math.random() < 0.6) {
-        state.obstacles.push({kind:'meteor', x: rand(40, W+80), y: -30, w: 26, h: 26, vx: -rand(0.3,1.0), vy: rand(2.0,3.4), scored:false, passed:false});
-      } else {
-        // Geyser erupting from the ground
-        const h = rand(90,180);
-        state.obstacles.push({kind:'geyser', x: W+40, y: H-GROUND_H-h, w: rand(34,50), h, scored:false, passed:false});
-      }
-    } else if (era === 'CYBER CITY') {
-      // Data block: weaves up and down
-      const baseY = rand(90, H-GROUND_H-140);
-      state.obstacles.push({kind:'data', x: W+40, y: baseY, baseY, w: rand(50,95), h: rand(26,44), amp: rand(20,55), freq: rand(1.5,3), phase: rand(0,Math.PI*2), scored:false, passed:false});
-    } else {
-      // Asteroid: drifts left with mild homing toward the bird
-      const r = rand(16,30);
-      state.obstacles.push({kind:'asteroid', x: W+40, y: rand(70, H-GROUND_H-70), r, w: r*2, h: r*2, vx: -rand(1.6,2.6), homing: rand(0.2,0.6), scored:false, passed:false});
-    }
-    // occasional shield pickup so the player can practice for the final boss
-    if (Math.random() < 0.15) {
-      state.pickups.push({x:W+30, y: rand(120, H-GROUND_H-120), type:'shield', taken:false, phase:rand(0,Math.PI*2)});
-    }
-  }
+    def make_pipe(self, x):
+        gap = self.diff["pipe_gap"]
+        # Gradual difficulty in level 1
+        if self.level == 1:
+            gap -= min(28, self.score * 1.2)
+        gap = max(120, gap)
+        margin = 115
+        min_gap_y = margin + gap // 2
+        max_gap_y = HEIGHT - GROUND_HEIGHT - margin - gap // 2
+        gap_y = random.randint(int(min_gap_y), int(max_gap_y))
+        kind = "normal"
+        moving = False
+        breathe = False
+        if self.score >= 15 and random.random() < 0.45:
+            moving = True
+        if self.score >= 15 and random.random() < 0.25:
+            breathe = True
+        # Glitch pipe appears as a surprise (not too often)
+        if self.score >= 5 and random.random() < 0.22:
+            kind = "glitch"
+            moving = False
+            breathe = False
 
-  function moveAndCollidePickups(speed, step){
-    for (const pk of state.pickups){ pk.x -= speed*step; pk.y += Math.sin(state.t*3 + pk.phase)*0.5*step; }
-    for (const pk of state.pickups){
-      if (pk.taken) continue;
-      const dx=BIRD_X-pk.x, dy=state.birdY-pk.y;
-      if (Math.sqrt(dx*dx+dy*dy) < state.birdR + 16){ pk.taken=true; applyPickup(pk.type); }
-    }
-    state.pickups = state.pickups.filter(p=>!p.taken && p.x>-60);
-  }
-
-  function updateLevel3(step){
-    const n = state.t;
-    if (state.finalBoss){ updateFinalBoss(step); return; }
-
-    // era cycle
-    if (n >= state.eraChangeAt){ state.eraIndex=(state.eraIndex+1)%3; state.eraChangeAt=n+7; showFlash('ERA SHIFT: '+eraName(),1.4); }
-    if (n >= state.nextObstacleAt){
-      spawnEraObstacle();
-      if (Math.random()<0.4) spawnEraObstacle();
-      const base = Math.max(0.7, 1.4 - (state.score-50)*0.01);
-      state.nextObstacleAt = n + rand(base, base+0.5);
-    }
-
-    let speed = diff().pipeSpeed + 0.8 + Math.min(state.endless?4.0:2.0, (state.score-50)*0.03);
-    if (n < state.fastUntil) speed *= 1.5; else if (n < state.slowUntil) speed *= 0.6;
-
-    // move obstacles by kind
-    for (const o of state.obstacles){
-      if (o.kind === 'meteor'){
-        o.x += o.vx*step; o.y += o.vy*step;
-      } else {
-        o.x -= speed*step;
-        if (o.kind === 'data') o.y = o.baseY + Math.sin(n*o.freq + o.phase)*o.amp;
-        else if (o.kind === 'asteroid'){
-          o.y += (state.birdY - o.y) * o.homing * 0.02 * step;
-          o.y = clamp(o.y, 40, H-GROUND_H-40);
+        p = {
+            "x": float(x),
+            "gap_y": float(gap_y),
+            "base_gap_y": float(gap_y),
+            "gap": float(gap),
+            "base_gap": float(gap),
+            "passed": False,
+            "kind": kind,  # normal | glitch
+            "moving": moving,
+            "breathe": breathe,
+            "phase": random.uniform(0, math.pi * 2),
+            "rewarded_glitch": False,
         }
-      }
-    }
+        # Sometimes attach a pickup
+        if kind == "normal" and random.random() < 0.35:
+            pickup_type = random.choice(["slow", "fast", "shrink", "grow"])
+            self.pickups.append({
+                "x": float(x + PIPE_WIDTH / 2),
+                "y": float(gap_y),
+                "type": pickup_type,
+                "taken": False,
+                "phase": random.uniform(0, math.pi * 2),
+            })
+        return p
 
-    // scoring & cleanup
-    state.obstacles = state.obstacles.filter(o=>{
-      if (o.kind === 'meteor'){
-        if (o.y > H-GROUND_H-8){ if(!o.scored){ o.scored=true; awardPass(); } return false; }
-        return o.x > -80;
-      }
-      if (!o.passed && o.x + o.w < BIRD_X - state.birdR){ o.passed=true; awardPass(); }
-      return o.x + o.w > -60;
-    });
+    def on_exit(self, _event=None):
+        self.running = False
+        self.save_settings()
+        self.sensor.stop()
+        self.root.destroy()
 
-    moveAndCollidePickups(speed, step);
+    def on_cycle_difficulty(self, _event=None):
+        names = list(DIFFICULTIES.keys())
+        idx = names.index(self.difficulty_name)
+        self.difficulty_name = names[(idx + 1) % len(names)]
+        self.save_settings()
+        play_sound("start")
 
-    // collisions
-    const bl=BIRD_X-state.birdR*0.85, br=BIRD_X+state.birdR*0.85, bt=state.birdY-state.birdR*0.85, bb=state.birdY+state.birdR*0.85;
-    for (const o of state.obstacles){
-      let hit;
-      if (o.kind === 'asteroid'){
-        const dx=BIRD_X-o.x, dy=state.birdY-o.y;
-        hit = Math.sqrt(dx*dx+dy*dy) < o.r + state.birdR*0.85;
-      } else {
-        hit = br>o.x && bl<o.x+o.w && bb>o.y && bt<o.y+o.h;
-      }
-      if (hit){
-        if (n < state.shieldUntil){ o.x=-9999; o.y=-9999; showFlash('OBSTACLE SMASH!',0.6); continue; }
-        triggerGameOver(); return;
-      }
-    }
-  }
+    def on_smoothing_up(self, _event=None):
+        self.smoothing = min(15, self.smoothing + 1)
+        self.sensor.set_smoothing(self.smoothing)
+        self.save_settings()
 
-  // ---------- Final boss: TIME CORE ----------
-  function finalCorePos(){
-    return { x: W-100 + Math.sin(state.t*1.2)*15, y: (H-GROUND_H)/2 + Math.sin(state.t*1.8)*120 };
-  }
+    def on_smoothing_down(self, _event=None):
+        self.smoothing = max(1, self.smoothing - 1)
+        self.sensor.set_smoothing(self.smoothing)
+        self.save_settings()
 
-  function startFinalBoss(){
-    state.finalBoss = true;
-    state.finalBossTriggered = true;
-    state.finalBossUntil = state.t + 15;
-    state.coreHits = 0;
-    state.coreInvulUntil = 0;
-    state.coreShots = [];
-    state.nextShotAt = state.t + 0.8;
-    state.obstacles = [];
-    state.pickups = [];
-    showFlash('FINAL: TIME CORE!', 2);
-  }
+    def on_pause_toggle(self, _event=None):
+        if not self.started or self.game_over or self.calibrating or self.boss_active:
+            return
+        self.paused = not self.paused
+        play_sound("pause")
 
-  function winGame(){
-    if (state.won) return;
-    state.won = true;
-    state.finalBoss = false;
-    state.coreShots = [];
-    state.flash = ''; state.flashUntil = 0;
-    if (state.score > highScore){ highScore = state.score; localStorage.setItem('flappy_code_highscore', String(highScore)); }
-  }
+    def on_calibrate(self, _event=None):
+        if not self.sensor.has_recent_data():
+            self.calibration_message = "لا يوجد قراءة من الحساس. وصّل الأردوينو أولاً."
+            self.calibrating = False
+            self.calibration_step = 0
+            return
+        self.calibrating = True
+        self.started = False
+        self.game_over = False
+        self.paused = False
+        self.calibration_step = 1
+        self.calibration_message = "المعايرة (1/2): قرّب يدك من الحساس ثم اضغط Space"
 
-  function updateFinalBoss(step){
-    const n = state.t;
-    const core = finalCorePos();
+    def handle_calibration_space(self):
+        if self.sensor.distance_cm is None:
+            return
+        sample = self.sensor.distance_cm
+        if self.calibration_step == 1:
+            self.dist_min_cm = float(clamp(sample, 2, 200))
+            self.calibration_step = 2
+            self.calibration_message = "المعايرة (2/2): أبعد يدك عن الحساس ثم اضغط Space"
+            play_sound("start")
+        elif self.calibration_step == 2:
+            self.dist_max_cm = float(clamp(sample, 2, 200))
+            if self.dist_max_cm <= self.dist_min_cm + 3:
+                self.dist_max_cm = self.dist_min_cm + 10
+            self.calibrating = False
+            self.calibration_step = 0
+            self.calibration_message = f"تمت المعايرة: {self.dist_min_cm:.0f}cm - {self.dist_max_cm:.0f}cm"
+            self.save_settings()
+            play_sound("score")
 
-    // spawn aimed shots
-    if (n >= state.nextShotAt){
-      const sp = 2.6;
-      const dx = BIRD_X - core.x, dy = state.birdY - core.y;
-      const len = Math.max(1, Math.hypot(dx,dy));
-      const count = state.score >= 90 ? 2 : 1;
-      for (let i=0;i<count;i++){
-        state.coreShots.push({x:core.x, y:core.y, vx:dx/len*sp + rand(-0.4,0.4), vy:dy/len*sp + rand(-0.5,0.5), r:9});
-      }
-      state.nextShotAt = n + rand(0.7, 1.1);
-    }
+    def on_flap_or_start(self, _event=None):
+        if self.calibrating:
+            self.handle_calibration_space()
+            return
+        if self.paused:
+            self.paused = False
+            play_sound("pause")
+            return
+        if not self.started:
+            self.reset(started=True)
+            play_sound("start")
+            return
+        if self.game_over:
+            self.reset(started=True)
+            play_sound("start")
+            return
+        if not self.sensor.has_recent_data():
+            self.bird_v = FLAP_STRENGTH
 
-    state.coreShots = state.coreShots.filter(s=>{
-      s.x += s.vx*step; s.y += s.vy*step;
-      return s.x > -40 && s.y > -40 && s.y < H+40;
-    });
+    def on_reset(self, _event=None):
+        self.calibrating = False
+        self.calibration_step = 0
+        self.calibration_message = ""
+        self.reset(started=False)
 
-    // shot collisions
-    for (const s of state.coreShots){
-      const dx=BIRD_X-s.x, dy=state.birdY-s.y;
-      if (Math.sqrt(dx*dx+dy*dy) < s.r + state.birdR*0.85){
-        if (n < state.shieldUntil){ s.x=-9999; showFlash('BLOCKED!',0.5); continue; }
-        triggerGameOver(); return;
-      }
-    }
-    state.coreShots = state.coreShots.filter(s=>s.x>-100);
+    def schedule_spawn(self):
+        if not self.running:
+            return
+        if self.started and not self.game_over and not self.paused and not self.calibrating and self.level == 1:
+            if not self.pipes or self.pipes[-1]["x"] < WIDTH - 240:
+                self.pipes.append(self.make_pipe(WIDTH + 30))
+        # spawn rate affected by fast/slow
+        delay = self.diff["spawn_ms"]
+        if self.now < self.fast_until:
+            delay = int(delay * 0.7)
+        elif self.now < self.slow_until:
+            delay = int(delay * 1.35)
+        self.root.after(delay, self.schedule_spawn)
 
-    // core contact: shield = damage the core, no shield = death
-    const dx=BIRD_X-core.x, dy=state.birdY-core.y;
-    const dist=Math.sqrt(dx*dx+dy*dy);
-    if (dist < 36 + state.birdR*0.85 && n >= state.coreInvulUntil){
-      if (n < state.shieldUntil){
-        state.coreHits++;
-        state.shieldUntil = 0; // consume shield on hit
-        state.coreInvulUntil = n + 1.2;
-        showFlash(`CORE HIT ${state.coreHits}/3!`, 1.0);
-        if (state.coreHits >= 3){ winGame(); return; }
-      } else {
-        triggerGameOver(); return;
-      }
-    }
+    def tick(self):
+        if not self.running:
+            return
+        self.world_time += FRAME_MS / 1000.0
+        if self.started and not self.game_over and not self.paused and not self.calibrating:
+            self.update_game()
+        self.draw()
+        self.root.after(FRAME_MS, self.tick)
 
-    // survive 15s = also win
-    if (n >= state.finalBossUntil) winGame();
-  }
+    def sensor_target_y(self):
+        d = clamp(self.sensor.distance_cm, self.dist_min_cm, self.dist_max_cm)
+        ratio = (d - self.dist_min_cm) / max(1.0, (self.dist_max_cm - self.dist_min_cm))
+        if self.now < self.mirror_until:
+            ratio = 1.0 - ratio  # Mirror mode
+        top = self.bird_r + 12
+        bottom = HEIGHT - GROUND_HEIGHT - self.bird_r - 12
+        return top + ratio * (bottom - top)
 
-  // Drawing helpers
-  function lerp(a,b,t){ return a+(b-a)*t; }
-  function lerpColor(c1,c2,t){
-    t=clamp(t,0,1);
-    const p = (c)=>[parseInt(c.slice(1,3),16),parseInt(c.slice(3,5),16),parseInt(c.slice(5,7),16)];
-    const [r1,g1,b1]=p(c1), [r2,g2,b2]=p(c2);
-    const r=Math.round(lerp(r1,r2,t)), g=Math.round(lerp(g1,g2,t)), b=Math.round(lerp(b1,b2,t));
-    return `rgb(${r},${g},${b})`;
-  }
+    def current_speed(self):
+        speed = self.diff["pipe_speed"]
+        # Gradual difficulty in level 1
+        if self.level == 1:
+            speed += min(1.4, self.score * 0.04)
+        if self.now < self.fast_until:
+            speed *= 1.7
+        elif self.now < self.slow_until:
+            speed *= 0.55
+        return speed
 
-  function drawBackground(){
-    const night = ((Math.floor(state.score/8)%2)===0);
-    let top = night ? '#070B1A' : '#2B7BBB';
-    let bottom = night ? '#162A52' : '#A9D8FF';
-    if (state.level===3){
-      const era=eraName();
-      if (era==='PREHISTORIC'){ top='#6B3F1D'; bottom='#E7C28A'; }
-      else if (era==='CYBER CITY'){ top='#050A1A'; bottom='#1A2F5C'; }
-      else { top='#02030A'; bottom='#1A103A'; }
-    }
-    if (state.t < state.mirrorUntil){ top=lerpColor(top,'#5A1030',0.45); bottom=lerpColor(bottom,'#3A0A5A',0.45); }
+    def active_bird_radius(self):
+        if self.now < self.grow_until:
+            return BIRD_R + 8
+        if self.now < self.shrink_until:
+            return max(9, BIRD_R - 5)
+        return BIRD_R
 
-    // smooth vertical gradient (cheaper than 44 rects)
-    const grad = ctx.createLinearGradient(0,0,0,H);
-    grad.addColorStop(0, top);
-    grad.addColorStop(1, bottom);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0,0,W,H);
+    def show_flash(self, msg, duration=1.5):
+        self.flash_message = msg
+        self.flash_until = self.now + duration
 
-    if (state.level===3){
-      const era=eraName();
-      if (era==='PREHISTORIC'){
-        ctx.fillStyle='#FFD18A'; circle(W-100,100,40); ctx.fill();
-        ctx.fillStyle='#8A5A2B'; tri(0,470,70,360,150,470); tri(300,470,380,380,440,470);
-        ctx.fillStyle='#7A4A24'; tri(120,470,230,330,340,470);
-      } else if (era==='CYBER CITY'){
-        ctx.fillStyle='#AEEBFF';
-        for(let i=0;i<50;i++){ ctx.fillRect((i*97)%W, (i*53)%320, 2,2); }
-        ctx.fillStyle='#0C1428'; ctx.fillRect(0,H-GROUND_H-90,W,90);
-        ctx.strokeStyle='#183055';
-        for(let x=0;x<W;x+=35){ line(x,H-GROUND_H-90,x,H-GROUND_H); }
-      } else {
-        ctx.fillStyle='#E8F3FF';
-        for(let i=0;i<80;i++){ ctx.fillRect((i*89)%W,(i*57)%420, (i%3===0?2:1),(i%3===0?2:1)); }
-        ctx.fillStyle='#6E5AA8'; circle(100,120,30); ctx.fill();
-        ctx.strokeStyle='#B9A7FF'; ctx.stroke();
-        ctx.fillStyle='#3E7A8C'; circle(320,190,20); ctx.fill();
-      }
-    } else {
-      if (night){
-        for(let i=0;i<60;i++){ ctx.fillStyle = i%3===0?'#D7E6FF':'#9FB6DD'; ctx.fillRect((i*73)%W, (i*41)%(H-GROUND_H-140)+10, 2,2); }
-        ctx.fillStyle='#2A345A'; circle(W-80,100,40); ctx.fill();
-        ctx.fillStyle='#F4F1C9'; circle(W-78,100,30); ctx.fill();
-      } else {
-        ctx.fillStyle='#FFE38A'; circle(W-90,100,40); ctx.fill();
-        ctx.strokeStyle='#FFEAA8';
-        for(let i=0;i<8;i++){ const a=i*Math.PI/4; line(W-90+Math.cos(a)*52,100+Math.sin(a)*52,W-90+Math.cos(a)*72,100+Math.sin(a)*72); }
-        drawCloud(60,120); drawCloud(240,80); drawCloud(340,150);
-      }
-      ctx.fillStyle = night ? '#7FD9FF' : '#245A86';
-      ctx.font = '12px Consolas, monospace';
-      for(const bit of state.codeBits){ ctx.fillText(bit.text, bit.x, bit.y); }
-      drawCity(night);
-    }
+    def current_level(self):
+        if self.score >= 50:
+            return 3
+        if self.score >= 25:
+            return 2
+        return 1
 
-    if (state.t < state.mirrorUntil){
-      ctx.strokeStyle = '#D45CFF'; ctx.lineWidth = 3; ctx.strokeRect(4,4,W-8,H-8);
-      ctx.strokeStyle = '#FF5C8A'; ctx.lineWidth = 1; ctx.strokeRect(8,8,W-16,H-16);
-    }
-  }
+    def maybe_trigger_surprises(self):
+        new_level = self.current_level()
+        if new_level != self.level:
+            self.level = new_level
+            if self.level == 2:
+                self.start_level2()
+            elif self.level == 3:
+                self.start_level3()
 
-  function drawCloud(x,y){
-    ctx.fillStyle='#F5FCFF';
-    ellipse(x+35,y+18,35,18); ellipse(x+60,y+10,35,20); ellipse(x+85,y+15,30,15);
-  }
-  function ellipse(x,y,rx,ry){ ctx.beginPath(); ctx.ellipse(x,y,rx,ry,0,0,Math.PI*2); ctx.fill(); }
-  function circle(x,y,r){ ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); }
-  function line(x1,y1,x2,y2){ ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke(); }
-  function tri(x1,y1,x2,y2,x3,y3){ ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.lineTo(x3,y3); ctx.closePath(); ctx.fill(); }
+        # Mirror mode at score 10 (once) - level 1
+        if self.score >= 10 and not self.mirror_triggered:
+            self.mirror_triggered = True
+            self.mirror_until = self.now + 5.0
+            self.show_flash("MIRROR MODE! الحركة انعكست", 2.0)
+            play_sound("power")
 
-  function drawCity(night){
-    ctx.fillStyle = night ? '#111A33' : '#6FA3C7';
-    ctx.beginPath();
-    const pts=[[0,450],[30,450],[30,360],[75,360],[75,410],[120,410],[120,320],[170,320],[170,390],[225,390],[225,300],[280,300],[280,365],[330,365],[330,330],[380,330],[380,410],[440,410],[440,450]];
-    ctx.moveTo(pts[0][0],pts[0][1]); for(const p of pts.slice(1)) ctx.lineTo(p[0],p[1]); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = night ? '#1B2748' : '#4F86AE';
-    ctx.beginPath();
-    const pts2=[[0,500],[0,430],[45,430],[45,370],[95,370],[95,445],[145,445],[145,340],[200,340],[200,430],[255,430],[255,360],[310,360],[310,420],[360,420],[360,330],[410,330],[410,445],[440,445],[440,500]];
-    ctx.moveTo(pts2[0][0],pts2[0][1]); for(const p of pts2.slice(1)) ctx.lineTo(p[0],p[1]); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = night ? '#7DF9FF' : '#EAF8FF';
-    ctx.font='8px Consolas';
-    for(const bx of [20,140,235,350]) for(let wy=355; wy<455; wy+=22){ if((bx+wy)%44===0) ctx.fillText('01', bx+2, wy+8); else { ctx.fillStyle = night?'#355C8A':'#D6ECFA'; ctx.fillRect(bx,wy,8,10); ctx.fillStyle = night ? '#7DF9FF' : '#EAF8FF'; } }
-  }
+        # Random blackout surprise in level 1
+        if self.level == 1 and self.score >= 8 and self.now >= self.blackout_until and random.random() < 0.0025:
+            self.blackout_until = self.now + 4.5
+            self.show_flash("RADAR BLACKOUT!", 1.8)
+            play_sound("power")
 
-  function drawGround(){
-    const y=H-GROUND_H;
-    ctx.fillStyle='#101722'; ctx.fillRect(0,y,W,GROUND_H);
-    ctx.fillStyle='#00D4FF'; ctx.fillRect(0,y,W,4);
-    ctx.fillStyle='#123B4A'; ctx.fillRect(0,y+4,W,6);
-    ctx.strokeStyle='#1F2C3A';
-    for(let i=-20;i<W+120;i+=40){ line(i,y+10,i-60,H); }
-    ctx.strokeStyle='#1A2532';
-    for(let gy=y+22; gy<H; gy+=18){ line(0,gy,W,gy); }
-    ctx.fillStyle='#5FAED1'; ctx.font='bold 10px Consolas'; ctx.textAlign='right'; ctx.fillText('</>  FLAPPY.CODE  0101', W-10, H-14); ctx.textAlign='left';
-  }
+    def start_level2(self):
+        self.boss_active = True
+        self.boss_lasers = []
+        self.next_laser_at = self.now + 0.8
+        self.pipes = []
+        self.pickups = []
+        self.obstacles = []
+        self.show_flash("LEVEL 2: DRONE ZONE!", 2.0)
+        play_sound("boss")
 
-  function drawPipes(){
-    for(const p of state.pipes){
-      const x1=p.x, x2=p.x+74, gap=p.gap;
-      const gapTop=p.gapY-gap/2, gapBottom=p.gapY+gap/2;
-      const blackout = state.t < state.blackoutUntil;
-      const near = Math.abs((x1+37)-BIRD_X) < 130 && Math.abs(p.gapY-state.birdY) < 180;
-      let body='#1E2F45', edge='#5EE7FF', inner='#263B57', glow='#00B7D6';
-      if (p.kind==='glitch'){ edge = (Math.floor(state.t*12)%2===0)?'#FF5CF1':'#7DF9FF'; body='#2A1838'; inner='#3A1F4A'; glow=edge; }
-      else if (blackout){ body='#0B1220'; inner='#0E1828'; edge = near?'#4BE7FF':'#1A2B3D'; glow=near?'#4BE7FF':'#101A28'; }
+    def start_level3(self):
+        self.boss_active = False
+        self.boss_lasers = []
+        self.pipes = []
+        self.pickups = []
+        self.obstacles = []
+        self.era_index = 0
+        self.era_change_at = self.now + 6.0
+        self.next_obstacle_at = self.now + 1.0
+        self.show_flash("LEVEL 3: TIME ERAS!", 2.0)
+        play_sound("power")
 
-      drawPipeSegment(x1,0,x2,gapTop,body,edge,inner,glow,true,p.kind==='glitch',blackout);
-      drawPipeSegment(x1,gapBottom,x2,H-GROUND_H,body,edge,inner,glow,false,p.kind==='glitch',blackout);
-    }
-  }
-  function drawPipeSegment(x1,top,x2,bottom,body,edge,inner,glow,capBottom,isGlitch,blackout){
-    if (bottom<=top) return;
-    ctx.fillStyle=body; ctx.strokeStyle=edge; ctx.lineWidth=2;
-    ctx.fillRect(x1,top,x2-x1,bottom-top); ctx.strokeRect(x1,top,x2-x1,bottom-top);
-    ctx.fillStyle=inner; ctx.fillRect(x1+8, top+(top===0?0:10), (x2-x1)-16, (bottom-top)-(capBottom?10:10));
-    if (isGlitch){
-      ctx.strokeStyle=edge; ctx.lineWidth=1;
-      for(let i=0;i<4;i++){ const yy=top+12+i*26; if(yy<bottom-12) line(x1+10,yy,x2-10,yy); }
-      ctx.fillStyle=edge; ctx.font='bold 10px Consolas'; ctx.textAlign='center'; ctx.fillText('GLITCH',(x1+x2)/2,(top+bottom)/2); ctx.textAlign='left';
-    } else {
-      ctx.strokeStyle=glow; ctx.lineWidth=2; line(x1+6,top+4,x1+6,bottom-4); line(x2-6,top+4,x2-6,bottom-4);
-      ctx.strokeStyle= blackout ? '#223848' : '#3A6C86'; ctx.lineWidth=1;
-      for(let yy=top+14; yy<bottom-10; yy+=28) line(x1+12,yy,x2-12,yy);
-    }
-    const capTop = capBottom ? bottom-18 : top;
-    ctx.fillStyle='#223A55'; ctx.strokeStyle=edge; ctx.lineWidth=2;
-    ctx.fillRect(x1-6,capTop,(x2-x1)+12,18); ctx.strokeRect(x1-6,capTop,(x2-x1)+12,18);
-  }
+    def end_boss(self):
+        # Kept for compatibility; level transitions now handled by score/level.
+        self.boss_active = False
+        self.boss_lasers = []
 
-  function drawPickups(){
-    for(const pk of state.pickups){
-      if (pk.taken) continue;
-      const colors = {slow:'#59D9FF', fast:'#FF7A7A', shrink:'#7CFF9A', grow:'#FFCC66', shield:'#7DF9FF'};
-      const labels = {slow:'SLOW', fast:'FAST', shrink:'MINI', grow:'MEGA', shield:'SHLD'};
-      const col = colors[pk.type]||'#fff';
-      const r = 14 + Math.sin(state.t*5 + pk.phase)*2;
-      ctx.strokeStyle=col; ctx.lineWidth=2; ctx.fillStyle='#0E1B2D';
-      circle(pk.x,pk.y,r); ctx.fill(); ctx.stroke();
-      ctx.fillStyle=col; ctx.font='bold 8px Consolas'; ctx.textAlign='center'; ctx.fillText(labels[pk.type]||'?', pk.x, pk.y+3); ctx.textAlign='left';
-    }
-  }
+    def try_activate_shield(self):
+        # Sonic Dash: very close hand activates shield (with cooldown)
+        if not self.sensor.has_recent_data():
+            return
+        d = self.sensor.distance_cm
+        if d is None:
+            return
+        # "very close" threshold: 3cm as requested (also keep within min range context)
+        if d <= 3.0 and self.now >= self.shield_cooldown_until and self.now >= self.shield_until:
+            self.shield_until = self.now + 1.0
+            self.shield_cooldown_until = self.now + 4.0
+            self.show_flash("SONIC SHIELD!", 0.8)
+            play_sound("shield")
 
-  function drawLasersAndDrone(){
-    ctx.fillStyle='#FF6B6B'; ctx.font='bold 18px Consolas'; ctx.textAlign='center'; ctx.fillText('DRONE BOSS', W/2, 116); ctx.textAlign='left';
-    for(const l of state.lasers){
-      const age = state.t - l.born;
-      if (age < 0.45){
-        ctx.strokeStyle = Math.floor(state.t*20)%2===0 ? '#7A2E2E':'#FFB3B3';
-        ctx.lineWidth=2; ctx.setLineDash([8,6]); line(0,l.y,W,l.y); ctx.setLineDash([]);
-        ctx.fillStyle='#FFB3B3'; ctx.font='bold 9px Consolas'; ctx.textAlign='center'; ctx.fillText('WARNING',W/2,l.y-12); ctx.textAlign='left';
-      } else {
-        ctx.fillStyle='#3A0A14'; ctx.fillRect(0,l.y-7,W,14);
-        ctx.strokeStyle='#FF4D6D'; ctx.lineWidth=4; line(0,l.y,W,l.y);
-        ctx.strokeStyle='#FFB3C1'; ctx.lineWidth=1; line(0,l.y-3,W,l.y-3);
-      }
-    }
-    // drone
-    const x=W-95 + Math.sin(state.t*1.4)*18;
-    const y=(H-GROUND_H)/2 + Math.sin(state.t*2.2)*150;
-    ctx.fillStyle='#1C2436'; ctx.strokeStyle='#7DF9FF'; ctx.lineWidth=2;
-    ctx.beginPath(); ctx.ellipse(x,y,34,18,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
-    ctx.fillStyle='#111827'; ctx.strokeStyle='#FF6B6B'; circle(x,y,10); ctx.fill(); ctx.stroke();
-    ctx.fillStyle='#FF4D6D'; circle(x,y,4); ctx.fill();
-    for(const [dx,dy] of [[-38,-18],[38,-18],[-38,18],[38,18]]){
-      ctx.strokeStyle='#8BE9FF'; ctx.lineWidth=2; line(x,y,x+dx,y+dy);
-      ctx.fillStyle='#223A55'; ctx.strokeStyle='#7DF9FF'; ctx.beginPath(); ctx.ellipse(x+dx,y+dy,8,4,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
-    }
-  }
+    def update_game(self):
+        self.bird_r = self.active_bird_radius()
+        self.maybe_trigger_surprises()
+        self.try_activate_shield()
 
-  function drawObstacles(){
-    const era=eraName();
-    for(const o of state.obstacles){
-      if (o.kind==='meteor'){
-        // fiery rock falling down
-        ctx.save(); ctx.translate(o.x,o.y); ctx.rotate(state.t*2 + o.x*0.01);
-        ctx.fillStyle='#7A4E2A'; ctx.strokeStyle='#FFB067'; ctx.lineWidth=2;
-        ctx.beginPath(); ctx.moveTo(-14,-8); ctx.lineTo(4,-14); ctx.lineTo(14,2); ctx.lineTo(6,14); ctx.lineTo(-12,10); ctx.closePath(); ctx.fill(); ctx.stroke();
-        ctx.fillStyle='#FF7A45'; ctx.beginPath(); ctx.moveTo(6,-4); ctx.lineTo(22,-2); ctx.lineTo(8,6); ctx.closePath(); ctx.fill();
-        ctx.restore();
-      } else if (o.kind==='geyser'){
-        ctx.fillStyle='#5A3A1E'; ctx.strokeStyle='#D9B37A'; ctx.lineWidth=2;
-        ctx.fillRect(o.x,o.y,o.w,o.h); ctx.strokeRect(o.x,o.y,o.w,o.h);
-        // steam plume
-        ctx.fillStyle='rgba(180,230,255,0.35)';
-        for(let i=0;i<3;i++){ ellipse(o.x+o.w/2 + Math.sin(state.t*3+i)*6, o.y-10-i*16, 12-i*2, 8); }
-      } else if (o.kind==='data'){
-        ctx.fillStyle='#15253F'; ctx.strokeStyle='#5EE7FF'; ctx.lineWidth=2;
-        ctx.fillRect(o.x,o.y,o.w,o.h); ctx.strokeRect(o.x,o.y,o.w,o.h);
-        ctx.fillStyle='#7DF9FF'; ctx.font='bold 10px Consolas'; ctx.textAlign='center';
-        ctx.fillText(choiceBit(o), o.x+o.w/2, o.y+o.h/2+4); ctx.textAlign='left';
-        ctx.strokeStyle='#2E7C99'; ctx.lineWidth=1; line(o.x+4,o.y+o.h/2,o.x+o.w-4,o.y+o.h/2);
-      } else { // asteroid
-        ctx.fillStyle='#5A4A78'; ctx.strokeStyle='#C9B7FF'; ctx.lineWidth=2;
-        circle(o.x,o.y,o.r); ctx.fill(); ctx.stroke();
-        ctx.fillStyle='#7A67A3'; circle(o.x-o.r*0.25,o.y-o.r*0.2,o.r*0.35); ctx.fill();
-        ctx.fillStyle='#8E7BB8'; circle(o.x+o.r*0.3,o.y+o.r*0.25,o.r*0.2); ctx.fill();
-      }
-    }
+        # Bird control
+        if self.sensor.has_recent_data():
+            target_y = self.sensor_target_y()
+            alpha = clamp(0.35 - (self.smoothing - 5) * 0.015, 0.12, 0.35)
+            self.bird_y += (target_y - self.bird_y) * alpha
+            self.bird_v = 0.0
+        else:
+            self.bird_v += GRAVITY
+            self.bird_y += self.bird_v
 
-    if (state.finalBoss) drawFinalBoss();
-    ctx.fillStyle='#FFD166'; ctx.font='bold 14px Consolas'; ctx.textAlign='center';
-    const title = state.finalBoss ? 'FINAL: TIME CORE' : ('ERA: '+era);
-    ctx.fillText(title, W/2, 116); ctx.textAlign='left';
-  }
+        # Move code bits (background)
+        for bit in self.code_bits:
+            bit["x"] -= bit["speed"]
+            if bit["x"] < -50:
+                bit["x"] = WIDTH + random.uniform(10, 80)
+                bit["y"] = random.uniform(20, HEIGHT - GROUND_HEIGHT - 40)
+                bit["text"] = random.choice(["{ }", "</>", "01", "if()", "while", "!=", "=>", "def", "++", "var", "&&", "0xA", "print()", "for i"])
 
-  function choiceBit(o){
-    const labels = ['</>','01','BUG','{}','!=','if'];
-    const seed = Math.floor((Math.abs(o.x||0) + Math.abs(o.baseY||o.y||0)));
-    return labels[seed % labels.length];
-  }
+        if self.level == 2:
+            self.update_boss()
+        elif self.level == 3:
+            self.update_level3()
+        else:
+            self.update_pipes_and_pickups()
 
-  function drawFinalBoss(){
-    const core = finalCorePos();
-    // shots
-    for(const s of state.coreShots){
-      ctx.fillStyle='#FFB3C1'; circle(s.x,s.y,s.r); ctx.fill();
-      ctx.strokeStyle='#FF4D6D'; ctx.lineWidth=2; ctx.stroke();
-    }
-    // core
-    const pulse = 1 + Math.sin(state.t*6)*0.08;
-    ctx.save(); ctx.translate(core.x,core.y); ctx.scale(pulse,pulse);
-    ctx.strokeStyle='#7DF9FF'; ctx.lineWidth=3; circle(0,0,34); ctx.stroke();
-    ctx.strokeStyle='#D45CFF'; ctx.lineWidth=2; circle(0,0,24); ctx.stroke();
-    ctx.fillStyle='#1A103A'; circle(0,0,18); ctx.fill();
-    ctx.fillStyle='#FF6B6B'; ctx.font='bold 12px Consolas'; ctx.textAlign='center'; ctx.fillText('CORE',0,4);
-    ctx.restore();
-    // progress
-    const left = Math.max(0, Math.ceil(state.finalBossUntil - state.t));
-    ctx.fillStyle='#D7ECFF'; ctx.font='bold 11px Consolas'; ctx.textAlign='center';
-    ctx.fillText(`Hits ${state.coreHits}/3  |  Survive ${left}s`, W/2, 136); ctx.textAlign='left';
-  }
+        # Boundaries
+        if self.bird_y - self.bird_r <= 0:
+            self.bird_y = self.bird_r
+            self.trigger_game_over()
+            return
+        if self.bird_y + self.bird_r >= HEIGHT - GROUND_HEIGHT:
+            self.bird_y = HEIGHT - GROUND_HEIGHT - self.bird_r
+            self.trigger_game_over()
+            return
+    def update_boss(self):
+        # Level 2: drone movement/lasers until score 50
+        self.boss_y = (HEIGHT - GROUND_HEIGHT) / 2 + math.sin(self.world_time * 2.2) * 150
+        self.boss_x = WIDTH - 95 + math.sin(self.world_time * 1.4) * 18
 
-  function drawBird(){
-    const x=BIRD_X, y=state.birdY, r=state.birdR;
-    if (state.t < state.shieldUntil){ ctx.strokeStyle='#7DF9FF'; ctx.lineWidth=3; circle(x,y,r+14); ctx.stroke(); ctx.strokeStyle='#00D4FF'; ctx.lineWidth=2; circle(x,y,r+10); ctx.stroke(); }
+        # Spawn lasers (faster as score grows)
+        if self.now >= self.next_laser_at:
+            laser_y = random.randint(80, HEIGHT - GROUND_HEIGHT - 80)
+            self.boss_lasers.append({"y": laser_y, "born": self.now, "duration": 1.2, "scored": False})
+            difficulty_gap = max(0.35, 0.85 - (self.score - 25) * 0.01)
+            self.next_laser_at = self.now + random.uniform(difficulty_gap, difficulty_gap + 0.35)
+            play_sound("boss")
 
-    if (birdImgReady) {
-      const size = r * 3.2; // visual size scales with powerups
-      const tilt = clamp(state.birdV * 0.035, -0.45, 0.55);
-      ctx.save();
-      ctx.translate(x, y);
-      ctx.rotate(tilt);
-      ctx.drawImage(birdImg, -size/2, -size/2, size, size);
-      ctx.restore();
-    } else {
-      // fallback drawn bird
-      ctx.fillStyle='#3FA9F5'; ctx.strokeStyle='#D8F1FF'; ctx.lineWidth=1;
-      ctx.beginPath(); ctx.moveTo(x-r-2,y-2); ctx.lineTo(x-r-14,y-10); ctx.lineTo(x-r-10,y+1); ctx.closePath(); ctx.fill(); ctx.stroke();
-      ctx.fillStyle='#4FC3F7'; ctx.strokeStyle='#EAF8FF'; ctx.lineWidth=2;
-      ctx.beginPath(); ctx.ellipse(x+1,y,r+5,r-1,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
-      ctx.fillStyle='#BFEFFF'; ctx.beginPath(); ctx.ellipse(x+4,y+4,r-4,r-6,0,0,Math.PI*2); ctx.fill();
-      ctx.fillStyle='white'; ctx.strokeStyle='#D8F1FF'; circle(x+10,y-4,5); ctx.fill(); ctx.stroke();
-      ctx.fillStyle='#1A1A1A'; circle(x+11,y-4,2); ctx.fill();
-      ctx.fillStyle='#FFB74D'; ctx.strokeStyle='#FFE0A8'; ctx.beginPath(); ctx.moveTo(x+r+4,y-3); ctx.lineTo(x+r+16,y+1); ctx.lineTo(x+r+4,y+4); ctx.closePath(); ctx.fill(); ctx.stroke();
-    }
-  }
+        # Award score when a laser wave is survived
+        for laser in self.boss_lasers:
+            age = self.now - laser["born"]
+            if (not laser.get("scored")) and age > 0.95:
+                laser["scored"] = True
+                self.score += 1
+                if self.score > self.high_score:
+                    self.high_score = self.score
+                    self.save_settings()
+                play_sound("score")
 
-  function drawHUD(){
-    ctx.textAlign='center';
-    ctx.fillStyle='#00D4FF'; ctx.font='bold 38px Consolas'; ctx.fillText(String(state.score), W/2+2, 57);
-    ctx.fillStyle='#F4FAFF'; ctx.fillText(String(state.score), W/2, 55);
-    const levelLabel = state.level===1?'LEVEL 1: PIPES':(state.level===2?'LEVEL 2: DRONE':(state.endless?'ENDLESS MODE':'LEVEL 3: TIME ERAS'));
-    ctx.fillStyle='#9BD7FF'; ctx.font='bold 11px Consolas'; ctx.fillText(`BEST ${highScore}   |   ${levelLabel}`, W/2, 94);
+        # Remove old lasers
+        self.boss_lasers = [l for l in self.boss_lasers if self.now - l["born"] < l["duration"]]
 
-    ctx.textAlign='left'; ctx.fillStyle='#D7ECFF'; ctx.font='10px Consolas';
-    ctx.fillText(`Difficulty: ${diffName} (${diff().label})   Shield: S / زر الدرع`, 10, 20);
+        # Collision with lasers
+        bird_left = BIRD_X - self.bird_r * 0.85
+        bird_right = BIRD_X + self.bird_r * 0.85
+        bird_top = self.bird_y - self.bird_r * 0.85
+        bird_bottom = self.bird_y + self.bird_r * 0.85
+        for laser in self.boss_lasers:
+            age = self.now - laser["born"]
+            # warning phase then active beam
+            if age > 0.45:
+                ly = laser["y"]
+                if bird_bottom > ly - 7 and bird_top < ly + 7:
+                    # shield protects
+                    if self.now < self.shield_until:
+                        continue
+                    self.trigger_game_over()
+                    return
 
-    const effects=[];
-    if (state.t<state.mirrorUntil) effects.push(`MIRROR ${Math.ceil(state.mirrorUntil-state.t)}s`);
-    if (state.t<state.shieldUntil) effects.push('SHIELD');
-    if (state.t<state.blackoutUntil) effects.push('RADAR');
-    if (state.t<state.slowUntil) effects.push('SLOW');
-    if (state.t<state.fastUntil) effects.push('FAST');
-    if (state.t<state.shrinkUntil) effects.push('MINI');
-    if (state.t<state.growUntil) effects.push('MEGA');
-    if (effects.length){ ctx.textAlign='right'; ctx.fillStyle='#FFD166'; ctx.fillText(effects.join(' | '), W-10, 20); ctx.textAlign='left'; }
+    def era_name(self):
+        eras = ["PREHISTORIC", "CYBER CITY", "SPACE"]
+        return eras[self.era_index % len(eras)]
 
-    // flash moved down to avoid overlap with level/boss titles at 116
-    if (state.t < state.flashUntil && state.flash){ ctx.textAlign='center'; ctx.fillStyle='#7DF9FF'; ctx.font='bold 16px Consolas'; ctx.fillText(state.flash, W/2, 152); ctx.textAlign='left'; }
+    def spawn_level3_obstacle(self):
+        era = self.era_name()
+        kind = random.choice(["top", "bottom", "float"])
+        w = random.randint(50, 90)
+        h = random.randint(50, 140)
+        gap_y = random.randint(130, HEIGHT - GROUND_HEIGHT - 130)
+        if kind == "top":
+            rect = {"x": float(WIDTH + 30), "y": 0.0, "w": w, "h": random.randint(80, 220), "kind": era, "passed": False}
+        elif kind == "bottom":
+            bh = random.randint(80, 220)
+            rect = {"x": float(WIDTH + 30), "y": float(HEIGHT - GROUND_HEIGHT - bh), "w": w, "h": bh, "kind": era, "passed": False}
+        else:
+            rect = {"x": float(WIDTH + 30), "y": float(gap_y - h / 2), "w": w, "h": h, "kind": era, "passed": False}
+        self.obstacles.append(rect)
 
-    // update mobile buttons labels
-    const btnShield = document.getElementById('btnShield');
-    const btnPause = document.getElementById('btnPause');
-    const btnDiff = document.getElementById('btnDiff');
-    if (btnDiff) btnDiff.textContent = '🔁 ' + diff().label;
-    if (btnPause) btnPause.textContent = state.paused ? '▶️ متابعة' : '⏸️ إيقاف';
-    if (btnShield) {
-      if (state.t < state.shieldUntil) btnShield.textContent = `🛡️ ${Math.ceil(state.shieldUntil-state.t)}s`;
-      else if (state.t < state.shieldCdUntil) btnShield.textContent = `🛡️ ${Math.ceil(state.shieldCdUntil-state.t)}s`;
-      else btnShield.textContent = '🛡️ درع';
-    }
+    def update_level3(self):
+        # Change era every 7 seconds
+        if self.now >= self.era_change_at:
+            self.era_index = (self.era_index + 1) % 3
+            self.era_change_at = self.now + 7.0
+            self.show_flash(f"ERA SHIFT: {self.era_name()}", 1.4)
+            play_sound("power")
 
-    if (state.won) {
-      ctx.fillStyle='rgba(5,8,20,0.60)'; ctx.fillRect(0,0,W,H);
-      ctx.textAlign='center';
-      ctx.fillStyle='#7CFF9A'; ctx.font='bold 34px Consolas'; ctx.fillText('SYSTEM CLEARED!', W/2, 240);
-      ctx.fillStyle='#F4FAFF'; ctx.font='bold 22px Consolas'; ctx.fillText(`SCORE ${state.score}`, W/2, 285);
-      ctx.fillStyle='#FFD166'; ctx.font='bold 16px Consolas'; ctx.fillText(`BEST ${highScore}`, W/2, 315);
-      // buttons
-      drawActionButton(WIN_BTN_REPLAY, '🔁 إعادة اللعب');
-      drawActionButton(WIN_BTN_ENDLESS, '♾️ وضع لا نهائي');
-      ctx.fillStyle='#D7ECFF'; ctx.font='13px Tahoma, Arial'; ctx.fillText('أو اضغط R / Space للإعادة — E للّانهائي', W/2, 475);
-      ctx.textAlign='left';
-      return;
-    }
+        # Spawn random obstacles
+        if self.now >= self.next_obstacle_at:
+            self.spawn_level3_obstacle()
+            if random.random() < 0.35:
+                self.spawn_level3_obstacle()
+            # Faster over time
+            base = max(0.7, 1.4 - (self.score - 50) * 0.01)
+            self.next_obstacle_at = self.now + random.uniform(base, base + 0.5)
 
-    if (!state.started) drawBox('FLAPPY.CODE', 'Space / Click / لمس = بدء\nاسحب بإصبعك لتحريك العصفور (سلس)\nS = درع | P = إيقاف | D = صعوبة\nLevel 1 (0-24): أنابيب + مفاجآت\nLevel 2 (25-49): درون + ليزر\nLevel 3 (50+): عصور زمنية + وحش نهائي');
-    else if (state.paused) drawBox('PAUSED', 'اضغط P أو Space للمتابعة');
-    else if (state.gameOver) {
-      ctx.fillStyle='rgba(5,8,20,0.55)'; ctx.fillRect(0,0,W,H);
-      ctx.textAlign='center';
-      ctx.fillStyle='#FF6B6B'; ctx.font='bold 36px Consolas'; ctx.fillText('GAME OVER', W/2, 250);
-      ctx.fillStyle='#F4FAFF'; ctx.font='bold 24px Consolas'; ctx.fillText(`SCORE ${state.score}`, W/2, 300);
-      ctx.fillStyle='#FFD166'; ctx.font='bold 18px Consolas'; ctx.fillText(`BEST ${highScore}`, W/2, 335);
-      ctx.fillStyle='#D7ECFF'; ctx.font='14px Consolas'; ctx.fillText('اضغط Space / Click لإعادة اللعب', W/2, 380);
-      ctx.textAlign='left';
-    }
-  }
+        speed = self.diff["pipe_speed"] + 0.8 + min(2.0, (self.score - 50) * 0.03)
+        if self.now < self.fast_until:
+            speed *= 1.5
+        elif self.now < self.slow_until:
+            speed *= 0.6
 
-  function drawActionButton(b, label){
-    ctx.fillStyle='#13243A'; ctx.strokeStyle='#2BD9FF'; ctx.lineWidth=2;
-    ctx.beginPath();
-    const r=10;
-    ctx.roundRect ? ctx.roundRect(b.x,b.y,b.w,b.h,r) : ctx.rect(b.x,b.y,b.w,b.h);
-    ctx.fill(); ctx.stroke();
-    ctx.fillStyle='#F4FAFF'; ctx.font='bold 16px Tahoma, Arial'; ctx.textAlign='center';
-    ctx.fillText(label, b.x+b.w/2, b.y+b.h/2+6);
-  }
+        for ob in self.obstacles:
+            ob["x"] -= speed
+            # slight vertical drift for floating objects
+            if ob["y"] > 0 and ob["y"] + ob["h"] < HEIGHT - GROUND_HEIGHT:
+                ob["y"] += math.sin(self.world_time * 2.5 + ob["x"] * 0.02) * 0.8
+                ob["y"] = clamp(ob["y"], 40, HEIGHT - GROUND_HEIGHT - ob["h"] - 40)
 
-  function drawBox(title, body){
-    const x1=28,y1=165,x2=W-28,y2=460;
-    ctx.fillStyle='#0F1A2E'; ctx.strokeStyle='#00D4FF'; ctx.lineWidth=2;
-    ctx.fillRect(x1,y1,x2-x1,y2-y1); ctx.strokeRect(x1,y1,x2-x1,y2-y1);
-    ctx.strokeStyle='#00D4FF'; ctx.lineWidth=1; line(x1+12,y1+12,x2-12,y1+12); line(x1+12,y2-12,x2-12,y2-12);
-    ctx.textAlign='center'; ctx.fillStyle='#F4FAFF'; ctx.font='bold 30px Consolas'; ctx.fillText(title,W/2,y1+48);
-    ctx.fillStyle='#D7ECFF'; ctx.font='13px Tahoma, Arial';
-    const lines = body.split('\n');
-    lines.forEach((ln,i)=> ctx.fillText(ln, W/2, y1+110 + i*28));
-    ctx.textAlign='left';
-  }
+        # score when passed
+        for ob in self.obstacles:
+            if not ob.get("passed") and ob["x"] + ob["w"] < BIRD_X - self.bird_r:
+                ob["passed"] = True
+                self.score += 1
+                if self.score > self.high_score:
+                    self.high_score = self.score
+                    self.save_settings()
+                play_sound("score")
 
-  function render(){
-    ctx.clearRect(0,0,W,H);
-    drawBackground();
-    if (state.level===1){ drawPipes(); drawPickups(); }
-    else if (state.level===2){ drawLasersAndDrone(); }
-    else { drawObstacles(); drawPickups(); }
-    drawGround();
-    drawBird();
-    drawHUD();
-  }
+        self.obstacles = [o for o in self.obstacles if o["x"] + o["w"] > -40]
 
-  function loop(ts){
-    if (!state.lastTs) state.lastTs = ts;
-    const dt = Math.min(0.033, (ts - state.lastTs)/1000);
-    state.lastTs = ts;
-    update(dt);
-    render();
-    requestAnimationFrame(loop);
-  }
+        # collisions
+        bird_left = BIRD_X - self.bird_r * 0.85
+        bird_right = BIRD_X + self.bird_r * 0.85
+        bird_top = self.bird_y - self.bird_r * 0.85
+        bird_bottom = self.bird_y + self.bird_r * 0.85
+        for ob in self.obstacles:
+            ox1, oy1 = ob["x"], ob["y"]
+            ox2, oy2 = ox1 + ob["w"], oy1 + ob["h"]
+            overlap = bird_right > ox1 and bird_left < ox2 and bird_bottom > oy1 and bird_top < oy2
+            if overlap:
+                if self.now < self.shield_until:
+                    ob["x"] = -9999
+                    self.show_flash("OBSTACLE SMASH!", 0.6)
+                    play_sound("shield")
+                    continue
+                self.trigger_game_over()
+                return
 
-  reset(false);
-  requestAnimationFrame(loop);
-})();
-</script>
-</body>
-</html>
+    def update_pipes_and_pickups(self):
+        speed = self.current_speed()
+
+        # Move and animate pipes
+        for pipe in self.pipes:
+            pipe["x"] -= speed
+            if pipe["moving"]:
+                pipe["gap_y"] = pipe["base_gap_y"] + math.sin(self.world_time * 2.0 + pipe["phase"]) * 38
+            if pipe["breathe"]:
+                pipe["gap"] = pipe["base_gap"] + math.sin(self.world_time * 2.4 + pipe["phase"]) * 18
+
+        # Move pickups
+        for pk in self.pickups:
+            pk["x"] -= speed
+            pk["y"] += math.sin(self.world_time * 3.0 + pk["phase"]) * 0.5
+
+        # Score and glitch reward
+        for pipe in self.pipes:
+            pipe_right = pipe["x"] + PIPE_WIDTH
+            if not pipe["passed"] and pipe_right < BIRD_X - self.bird_r:
+                pipe["passed"] = True
+                if pipe["kind"] == "glitch":
+                    # Passing through glitch pipe gives +3
+                    self.score += 3
+                    pipe["rewarded_glitch"] = True
+                    self.show_flash("GLITCH BONUS +3!", 1.0)
+                    play_sound("power")
+                else:
+                    self.score += 1
+                    play_sound("score")
+                if self.score > self.high_score:
+                    self.high_score = self.score
+                    self.save_settings()
+
+        # Pickup collisions
+        for pk in self.pickups:
+            if pk["taken"]:
+                continue
+            dx = (BIRD_X - pk["x"])
+            dy = (self.bird_y - pk["y"])
+            if (dx * dx + dy * dy) ** 0.5 < self.bird_r + 16:
+                pk["taken"] = True
+                self.apply_pickup(pk["type"])
+
+        # Cleanup
+        self.pipes = [p for p in self.pipes if p["x"] + PIPE_WIDTH > -20]
+        self.pickups = [p for p in self.pickups if (not p["taken"]) and p["x"] > -40]
+
+        # Collisions with pipes
+        bird_left = BIRD_X - self.bird_r * 0.85
+        bird_right = BIRD_X + self.bird_r * 0.85
+        bird_top = self.bird_y - self.bird_r * 0.85
+        bird_bottom = self.bird_y + self.bird_r * 0.85
+
+        for pipe in self.pipes:
+            px1 = pipe["x"]
+            px2 = pipe["x"] + PIPE_WIDTH
+            gap = pipe["gap"]
+            gap_top = pipe["gap_y"] - gap / 2
+            gap_bottom = pipe["gap_y"] + gap / 2
+            overlaps_x = bird_right > px1 and bird_left < px2
+            if not overlaps_x:
+                continue
+
+            hits_top = bird_top < gap_top
+            hits_bottom = bird_bottom > gap_bottom
+
+            if pipe["kind"] == "glitch":
+                # Glitch pipe: no death when passing through; it is safe.
+                continue
+
+            if hits_top or hits_bottom:
+                # Sonic dash shield breaks pipe instead of dying
+                if self.now < self.shield_until:
+                    pipe["x"] = -9999  # remove/break pipe
+                    self.show_flash("PIPE SMASH!", 0.6)
+                    play_sound("shield")
+                    continue
+                self.trigger_game_over()
+                return
+
+    def apply_pickup(self, kind):
+        if kind == "slow":
+            self.slow_until = self.now + 5.0
+            self.fast_until = 0.0
+            self.show_flash("SLOW MOTION", 1.2)
+        elif kind == "fast":
+            self.fast_until = self.now + 5.0
+            self.slow_until = 0.0
+            self.show_flash("TIME WARP SPEED! x2 نقاط", 1.2)
+        elif kind == "shrink":
+            self.shrink_until = self.now + 6.0
+            self.grow_until = 0.0
+            self.show_flash("SHRINK MODE", 1.2)
+        elif kind == "grow":
+            self.grow_until = self.now + 5.0
+            self.shrink_until = 0.0
+            self.show_flash("GIANT MODE", 1.2)
+        play_sound("power")
+
+    def add_score_for_pass(self, points=1):
+        # helper if needed later
+        self.score += points
+        if self.score > self.high_score:
+            self.high_score = self.score
+            self.save_settings()
+
+    def trigger_game_over(self):
+        if not self.game_over:
+            self.game_over = True
+            play_sound("game_over")
+            self.save_settings()
+
+    # -----------------------------
+    # Drawing
+    # -----------------------------
+    def draw(self):
+        c = self.canvas
+        c.delete("all")
+
+        self.draw_background()
+
+        if self.level == 1:
+            for pipe in self.pipes:
+                self.draw_pipe(pipe)
+            for pk in self.pickups:
+                self.draw_pickup(pk)
+        elif self.level == 2:
+            self.draw_boss()
+        else:
+            self.draw_level3_obstacles()
+
+        self.draw_ground()
+        self.draw_bird()
+        self.draw_hud()
+
+    def is_night(self):
+        # Alternate day/night by score blocks (programmer-ish cycle)
+        cycle = ((self.score // 8) % 2) == 0
+        return cycle
+
+    def draw_background(self):
+        c = self.canvas
+        night = self.is_night()
+        top = NIGHT_TOP if night else DAY_TOP
+        bottom = NIGHT_BOTTOM if night else DAY_BOTTOM
+
+        # Level 3 era themes override
+        if self.level == 3:
+            era = self.era_name()
+            if era == "PREHISTORIC":
+                top, bottom = "#6B3F1D", "#E7C28A"
+            elif era == "CYBER CITY":
+                top, bottom = "#050A1A", "#1A2F5C"
+            else:  # SPACE
+                top, bottom = "#02030A", "#1A103A"
+
+        # Mirror mode flash overlay tint
+        mirror = self.now < self.mirror_until
+        if mirror:
+            top = lerp_color(top, "#5A1030", 0.45)
+            bottom = lerp_color(bottom, "#3A0A5A", 0.45)
+
+        # Vertical gradient sky
+        steps = 44
+        for i in range(steps):
+            t = i / (steps - 1)
+            color = lerp_color(top, bottom, t)
+            y1 = int(i * HEIGHT / steps)
+            y2 = int((i + 1) * HEIGHT / steps)
+            c.create_rectangle(0, y1, WIDTH, y2, fill=color, outline="")
+
+        # Era-specific details
+        if self.level == 3:
+            era = self.era_name()
+            if era == "PREHISTORIC":
+                c.create_oval(WIDTH - 140, 60, WIDTH - 60, 140, fill="#FFD18A", outline="#FFE8B5")
+                c.create_polygon([(0, 470), (70, 360), (150, 470)], fill="#8A5A2B", outline="")
+                c.create_polygon([(120, 470), (230, 330), (340, 470)], fill="#7A4A24", outline="")
+                c.create_polygon([(300, 470), (380, 380), (440, 470)], fill="#8A5A2B", outline="")
+            elif era == "CYBER CITY":
+                rng = random.Random(2026)
+                for _ in range(50):
+                    x = rng.randint(10, WIDTH - 10)
+                    y = rng.randint(10, HEIGHT - GROUND_HEIGHT - 120)
+                    c.create_oval(x, y, x + 2, y + 2, fill="#AEEBFF", outline="")
+                c.create_rectangle(0, HEIGHT - GROUND_HEIGHT - 90, WIDTH, HEIGHT - GROUND_HEIGHT, fill="#0C1428", outline="")
+                for i in range(0, WIDTH, 35):
+                    c.create_line(i, HEIGHT - GROUND_HEIGHT - 90, i, HEIGHT - GROUND_HEIGHT, fill="#183055")
+            else:  # SPACE
+                rng = random.Random(99)
+                for _ in range(80):
+                    x = rng.randint(10, WIDTH - 10)
+                    y = rng.randint(10, HEIGHT - GROUND_HEIGHT - 60)
+                    s = 1 if rng.random() < 0.7 else 2
+                    c.create_oval(x, y, x + s, y + s, fill="#E8F3FF", outline="")
+                c.create_oval(70, 90, 130, 150, fill="#6E5AA8", outline="#B9A7FF")
+                c.create_oval(300, 170, 340, 210, fill="#3E7A8C", outline="#9FE3F5")
+        else:
+            # Stars / sun
+            if night:
+                rng = random.Random(1234)
+                for _ in range(55):
+                    x = rng.randint(10, WIDTH - 10)
+                    y = rng.randint(10, HEIGHT - GROUND_HEIGHT - 120)
+                    tw = (math.sin(self.world_time * 2 + x * 0.1) + 1) / 2
+                    size = 1 if tw < 0.5 else 2
+                    col = "#D7E6FF" if tw > 0.3 else "#8FA8D6"
+                    c.create_oval(x, y, x + size, y + size, fill=col, outline="")
+                c.create_oval(WIDTH - 120, 60, WIDTH - 40, 140, fill="#2A345A", outline="")
+                c.create_oval(WIDTH - 108, 70, WIDTH - 48, 130, fill="#F4F1C9", outline="#FFFBE0")
+            else:
+                c.create_oval(WIDTH - 130, 60, WIDTH - 50, 140, fill="#FFE38A", outline="#FFF3C0", width=2)
+                for i in range(8):
+                    ang = i * math.pi / 4
+                    sx = WIDTH - 90 + math.cos(ang) * 52
+                    sy = 100 + math.sin(ang) * 52
+                    ex = WIDTH - 90 + math.cos(ang) * 72
+                    ey = 100 + math.sin(ang) * 72
+                    c.create_line(sx, sy, ex, ey, fill="#FFEAA8", width=2)
+                self._draw_cloud(60, 120)
+                self._draw_cloud(240, 80)
+                self._draw_cloud(340, 150)
+
+            # Programming-themed floating code bits
+            for bit in self.code_bits:
+                shade = "#7FD9FF" if night else "#245A86"
+                c.create_text(bit["x"], bit["y"], text=bit["text"], fill=shade, font=("Consolas", bit["size"]))
+
+            # Distant skyline / circuit hills
+            self._draw_city_layer(night)
+
+        # Mirror mode border pulse
+        if mirror:
+            pulse = 2 + int((math.sin(self.world_time * 10) + 1) * 2)
+            c.create_rectangle(4, 4, WIDTH - 4, HEIGHT - 4, outline="#D45CFF", width=pulse)
+            c.create_rectangle(8, 8, WIDTH - 8, HEIGHT - 8, outline="#FF5C8A", width=1)
+
+    def _draw_cloud(self, x, y):
+        c = self.canvas
+        color = "#F5FCFF"
+        c.create_oval(x, y, x + 70, y + 35, fill=color, outline=color)
+        c.create_oval(x + 25, y - 10, x + 95, y + 30, fill=color, outline=color)
+        c.create_oval(x + 55, y, x + 115, y + 30, fill=color, outline=color)
+
+    def _draw_city_layer(self, night):
+        c = self.canvas
+        far = "#111A33" if night else "#6FA3C7"
+        near = "#1B2748" if night else "#4F86AE"
+        # far
+        pts = [(0, 450), (30, 450), (30, 360), (75, 360), (75, 410), (120, 410), (120, 320), (170, 320),
+               (170, 390), (225, 390), (225, 300), (280, 300), (280, 365), (330, 365), (330, 330), (380, 330), (380, 410), (440, 410), (440, 450)]
+        c.create_polygon(pts, fill=far, outline="")
+        # near
+        pts2 = [(0, 500), (0, 430), (45, 430), (45, 370), (95, 370), (95, 445), (145, 445), (145, 340), (200, 340),
+                (200, 430), (255, 430), (255, 360), (310, 360), (310, 420), (360, 420), (360, 330), (410, 330), (410, 445), (440, 445), (440, 500)]
+        c.create_polygon(pts2, fill=near, outline="")
+        # "code windows"
+        win = "#7DF9FF" if night else "#EAF8FF"
+        for bx in (20, 140, 235, 350):
+            for wy in range(355, 455, 22):
+                if (bx + wy) % 44 == 0:
+                    c.create_text(bx + 10, wy, text="01", fill=win, font=("Consolas", 8))
+                else:
+                    c.create_rectangle(bx, wy, bx + 8, wy + 10, fill="#355C8A" if night else "#D6ECFA", outline="")
+
+    def draw_ground(self):
+        c = self.canvas
+        y = HEIGHT - GROUND_HEIGHT
+        c.create_rectangle(0, y, WIDTH, HEIGHT, fill=GROUND, outline="")
+        c.create_rectangle(0, y, WIDTH, y + 4, fill=GROUND_ACCENT, outline="")
+        c.create_rectangle(0, y + 4, WIDTH, y + 10, fill="#123B4A", outline="")
+        for i in range(-20, WIDTH + 120, 40):
+            c.create_line(i, y + 10, i - 60, HEIGHT, fill="#1F2C3A", width=1)
+        for gy in range(y + 22, HEIGHT, 18):
+            c.create_line(0, gy, WIDTH, gy, fill="#1A2532", width=1)
+        # programming strip
+        c.create_text(WIDTH - 10, HEIGHT - 14, anchor="e", text="</>  FLAPPY.CODE  0101", fill="#5FAED1", font=("Consolas", 10, "bold"))
+
+    def _pipe_colors(self, pipe, near=False, blackout=False):
+        if pipe["kind"] == "glitch":
+            edge = "#FF5CF1" if int(self.world_time * 12) % 2 == 0 else "#7DF9FF"
+            body = "#2A1838"
+            inner = "#3A1F4A"
+            glow = edge
+            return body, edge, inner, glow
+        if blackout:
+            body = "#0B1220"
+            inner = "#0E1828"
+            edge = "#4BE7FF" if near else "#1A2B3D"
+            glow = "#4BE7FF" if near else "#101A28"
+            return body, edge, inner, glow
+        body = "#1E2F45"
+        edge = "#5EE7FF"
+        inner = "#263B57"
+        glow = "#00B7D6"
+        return body, edge, inner, glow
+
+    def draw_pipe(self, pipe):
+        c = self.canvas
+        x1 = pipe["x"]
+        x2 = x1 + PIPE_WIDTH
+        gap = pipe["gap"]
+        gap_top = pipe["gap_y"] - gap / 2
+        gap_bottom = pipe["gap_y"] + gap / 2
+        ground_y = HEIGHT - GROUND_HEIGHT
+
+        blackout = self.now < self.blackout_until
+        near = abs((x1 + PIPE_WIDTH / 2) - BIRD_X) < 130 and abs(pipe["gap_y"] - self.bird_y) < 180
+        body, edge, inner, glow = self._pipe_colors(pipe, near=near, blackout=blackout)
+
+        def draw_segment(top, bottom, cap_at_bottom=True):
+            if bottom <= top:
+                return
+            c.create_rectangle(x1, top, x2, bottom, fill=body, outline=edge, width=2)
+            c.create_rectangle(x1 + 8, top + (0 if top == 0 else 10), x2 - 8, bottom - (10 if cap_at_bottom else 0), fill=inner, outline="")
+
+            # glitch jitter lines
+            if pipe["kind"] == "glitch":
+                for i in range(4):
+                    yy = top + 12 + i * 26
+                    if yy < bottom - 12:
+                        off = random.randint(-4, 4)
+                        c.create_line(x1 + 10 + off, yy, x2 - 10 + off, yy, fill=edge, width=1)
+                c.create_text((x1 + x2) / 2, (top + bottom) / 2, text="GLITCH", fill=edge, font=("Consolas", 10, "bold"))
+            else:
+                c.create_line(x1 + 6, top + 4, x1 + 6, bottom - 4, fill=glow, width=2)
+                c.create_line(x2 - 6, top + 4, x2 - 6, bottom - 4, fill=glow, width=2)
+                for yy in range(int(top + 14), int(bottom - 10), 28):
+                    c.create_line(x1 + 12, yy, x2 - 12, yy, fill="#3A6C86" if not blackout else ("#2A6A7D" if near else "#15222D"), width=1)
+
+            # cap
+            if cap_at_bottom:
+                cap_top = bottom - 18
+                cap_bottom = bottom
+            else:
+                cap_top = top
+                cap_bottom = top + 18
+            c.create_rectangle(x1 - 6, cap_top, x2 + 6, cap_bottom, fill="#223A55" if not blackout else "#111C2A", outline=edge, width=2)
+            c.create_line(x1 - 2, cap_top + 4, x2 + 2, cap_top + 4, fill=glow, width=1)
+
+        draw_segment(0, gap_top, cap_at_bottom=True)
+        draw_segment(gap_bottom, ground_y, cap_at_bottom=False)
+    def draw_pickup(self, pk):
+        c = self.canvas
+        x, y = pk["x"], pk["y"]
+        t = pk["type"]
+        colors = {
+            "slow": ("#59D9FF", "SLOW"),
+            "fast": ("#FF7A7A", "FAST"),
+            "shrink": ("#7CFF9A", "MINI"),
+            "grow": ("#FFCC66", "MEGA"),
+        }
+        color, label = colors.get(t, ("#FFFFFF", "?"))
+        pulse = 2 * math.sin(self.world_time * 5 + pk["phase"])
+        r = 14 + pulse
+        c.create_oval(x - r, y - r, x + r, y + r, fill="#0E1B2D", outline=color, width=2)
+        c.create_text(x, y - 1, text=label, fill=color, font=("Consolas", 8, "bold"))
+        c.create_text(x, y + 18, text="◆", fill=color, font=("Consolas", 10))
+
+    def draw_boss(self):
+        c = self.canvas
+        # boss area warning
+        c.create_text(WIDTH // 2, 130, text="DRONE BOSS", fill="#FF6B6B", font=("Consolas", 18, "bold"))
+        # lasers
+        for laser in self.boss_lasers:
+            age = self.now - laser["born"]
+            y = laser["y"]
+            if age < 0.45:
+                # warning line
+                alpha_color = "#7A2E2E" if int(self.world_time * 20) % 2 == 0 else "#FFB3B3"
+                c.create_line(0, y, WIDTH, y, fill=alpha_color, width=2, dash=(8, 6))
+                c.create_text(WIDTH / 2, y - 12, text="WARNING", fill="#FFB3B3", font=("Consolas", 9, "bold"))
+            else:
+                c.create_rectangle(0, y - 7, WIDTH, y + 7, fill="#3A0A14", outline="")
+                c.create_line(0, y, WIDTH, y, fill="#FF4D6D", width=4)
+                c.create_line(0, y - 3, WIDTH, y - 3, fill="#FFB3C1", width=1)
+
+        # drone body
+        x, y = self.boss_x, self.boss_y
+        c.create_oval(x - 34, y - 18, x + 34, y + 18, fill="#1C2436", outline="#7DF9FF", width=2)
+        c.create_oval(x - 10, y - 10, x + 10, y + 10, fill="#111827", outline="#FF6B6B", width=2)
+        c.create_oval(x - 4, y - 4, x + 4, y + 4, fill="#FF4D6D", outline="")
+        # arms/props
+        for dx, dy in [(-38, -18), (38, -18), (-38, 18), (38, 18)]:
+            c.create_line(x, y, x + dx, y + dy, fill="#8BE9FF", width=2)
+            c.create_oval(x + dx - 8, y + dy - 4, x + dx + 8, y + dy + 4, fill="#223A55", outline="#7DF9FF")
+        c.create_text(x, y + 34, text="BOSS DRONE", fill="#9BD7FF", font=("Consolas", 9, "bold"))
+
+    def draw_level3_obstacles(self):
+        c = self.canvas
+        era = self.era_name()
+        for ob in self.obstacles:
+            x1, y1 = ob["x"], ob["y"]
+            x2, y2 = x1 + ob["w"], y1 + ob["h"]
+            if era == "PREHISTORIC":
+                c.create_rectangle(x1, y1, x2, y2, fill="#7A4E2A", outline="#D9B37A", width=2)
+                c.create_line(x1 + 6, y1 + 8, x2 - 6, y1 + 8, fill="#CFA06A")
+            elif era == "CYBER CITY":
+                c.create_rectangle(x1, y1, x2, y2, fill="#15253F", outline="#5EE7FF", width=2)
+                for yy in range(int(y1) + 8, int(y2) - 6, 16):
+                    c.create_line(x1 + 6, yy, x2 - 6, yy, fill="#2E7C99")
+            else:
+                c.create_oval(x1, y1, x2, y2, fill="#5A4A78", outline="#C9B7FF", width=2)
+                c.create_oval(x1 + 8, y1 + 8, x2 - 8, y2 - 8, fill="#7A67A3", outline="")
+        c.create_text(WIDTH // 2, 130, text=f"ERA: {era}", fill="#FFD166", font=("Consolas", 16, "bold"))
+
+    def draw_bird(self):
+        c = self.canvas
+        x = BIRD_X
+        y = self.bird_y
+        r = self.bird_r
+        shield = self.now < self.shield_until
+
+        # shield aura
+        if shield:
+            c.create_oval(x - r - 14, y - r - 14, x + r + 14, y + r + 14, outline="#7DF9FF", width=3)
+            c.create_oval(x - r - 10, y - r - 10, x + r + 10, y + r + 10, outline="#00D4FF", width=2)
+
+        # Tail feathers
+        c.create_polygon(x - r - 2, y - 2, x - r - 14, y - 10, x - r - 10, y + 1, fill="#3FA9F5", outline="#D8F1FF")
+        c.create_polygon(x - r - 2, y + 2, x - r - 14, y + 10, x - r - 10, y - 1, fill="#2D8ED6", outline="#D8F1FF")
+
+        # Body
+        c.create_oval(x - r - 4, y - r + 2, x + r + 6, y + r - 2, fill="#4FC3F7", outline="#EAF8FF", width=2)
+        # Belly
+        c.create_oval(x - 6, y - 2, x + r + 1, y + r - 4, fill="#BFEFFF", outline="")
+
+        # Wing (flapping)
+        wing_offset = -7 if (self.sensor.has_recent_data() or self.bird_v < 0) else 7
+        c.create_polygon(
+            x - 8, y + 1,
+            x + 8, y - 7 + wing_offset / 2,
+            x + 2, y + 10 + wing_offset / 2,
+            fill="#2E9AD8", outline="#EAF8FF", width=1
+        )
+
+        # Eye
+        c.create_oval(x + 5, y - 9, x + 15, y + 1, fill="white", outline="#D8F1FF")
+        c.create_oval(x + 9, y - 6, x + 13, y - 2, fill="#1A1A1A", outline="")
+        c.create_oval(x + 10, y - 5, x + 11, y - 4, fill="white", outline="")
+
+        # Beak
+        c.create_polygon(x + r + 4, y - 3, x + r + 16, y + 1, x + r + 4, y + 4, fill="#FFB74D", outline="#FFE0A8")
+        c.create_polygon(x + r + 4, y + 1, x + r + 13, y + 4, x + r + 4, y + 7, fill="#F39A2D", outline="#FFE0A8")
+
+        # Small crest
+        c.create_line(x - 2, y - r + 2, x - 6, y - r - 6, fill="#FFD166", width=2)
+        c.create_line(x + 2, y - r + 1, x + 2, y - r - 8, fill="#FF9F43", width=2)
+
+        # size indicator ring when powered
+        if self.now < self.shrink_until:
+            c.create_oval(x - r - 4, y - r - 4, x + r + 4, y + r + 4, outline="#7CFF9A", width=1)
+        if self.now < self.grow_until:
+            c.create_oval(x - r - 4, y - r - 4, x + r + 4, y + r + 4, outline="#FFCC66", width=2)
+
+    def draw_hud(self):
+        c = self.canvas
+        # Score / level
+        c.create_text(WIDTH // 2 + 2, 57, text=str(self.score), fill="#00D4FF", font=("Consolas", 38, "bold"))
+        c.create_text(WIDTH // 2, 55, text=str(self.score), fill="#F4FAFF", font=("Consolas", 38, "bold"))
+        level_label = {1: "LEVEL 1: PIPES", 2: "LEVEL 2: DRONE", 3: "LEVEL 3: TIME ERAS"}.get(self.level, "LEVEL 1")
+        c.create_text(WIDTH // 2, 92, text=f"BEST {self.high_score}   |   {level_label}", fill="#9BD7FF", font=("Consolas", 10, "bold"))
+
+        mode = "HAND SENSOR" if self.sensor.has_recent_data() else "KEYBOARD"
+        dist_text = f"{self.sensor.distance_cm:.1f} cm" if self.sensor.distance_cm is not None else "--"
+        raw_text = f"{self.sensor.raw_distance_cm:.0f} cm" if self.sensor.raw_distance_cm is not None else "--"
+        c.create_text(10, 10, anchor="nw", text=self.sensor.status, fill="#B8D7FF", font=("Consolas", 9))
+        c.create_text(10, 26, anchor="nw", text=f"Mode: {mode} | Distance: {dist_text} (raw {raw_text})", fill="#D7ECFF", font=("Consolas", 9, "bold"))
+        c.create_text(
+            10, 42, anchor="nw",
+            text=f"Difficulty: {self.difficulty_name} ({self.diff['label']}) | Smooth: {self.smoothing} | Range: {self.dist_min_cm:.0f}-{self.dist_max_cm:.0f}cm",
+            fill="#8FB6D9", font=("Consolas", 9),
+        )
+
+        # Active effects
+        effects = []
+        if self.now < self.mirror_until:
+            effects.append(f"MIRROR {int(self.mirror_until - self.now)+1}s")
+        if self.now < self.shield_until:
+            effects.append(f"SHIELD {self.shield_until - self.now:.1f}s")
+        elif self.now < self.shield_cooldown_until:
+            effects.append(f"Shield CD {int(self.shield_cooldown_until - self.now)+1}s")
+        if self.now < self.blackout_until:
+            effects.append("RADAR")
+        if self.now < self.slow_until:
+            effects.append("SLOW")
+        if self.now < self.fast_until:
+            effects.append("FAST x2")
+        if self.now < self.shrink_until:
+            effects.append("MINI")
+        if self.now < self.grow_until:
+            effects.append("MEGA")
+        if self.boss_active:
+            effects.append(f"BOSS {int(self.boss_until - self.now)+1}s")
+        if effects:
+            c.create_text(WIDTH - 10, 10, anchor="ne", text=" | ".join(effects), fill="#FFD166", font=("Consolas", 9, "bold"))
+
+        # Flash message
+        if self.now < self.flash_until and self.flash_message:
+            c.create_text(WIDTH // 2, 125, text=self.flash_message, fill="#7DF9FF", font=("Consolas", 14, "bold"))
+
+        if self.calibrating:
+            self.draw_center_box("CALIBRATION", self.calibration_message + "\nSpace = تأكيد    C = إعادة المعايرة", "#00D4FF")
+
+        if not self.started and not self.calibrating:
+            lines = (
+                "تحكم بحركة يدك أمام حساس التراسونيك\n"
+                "Space/Click = بدء | P = إيقاف مؤقت | D = صعوبة\n"
+                "C = معايرة | +/- = سلاسة | قرب اليد جداً (<3cm)=درع\n"
+                "Level 1 (0-24): أنابيب + مفاجآت\n"
+                "Level 2 (25-49): درون + ليزر\n"
+                "Level 3 (50+): عصور زمنية + عقبات عشوائية"
+            )
+            self.draw_center_box("FLAPPY.CODE", lines, "#00D4FF")
+            if self.calibration_message:
+                c.create_text(WIDTH // 2, HEIGHT - GROUND_HEIGHT - 20, text=self.calibration_message, fill="#9BD7FF", font=("Consolas", 10, "bold"))
+
+        if self.paused and not self.game_over:
+            self.draw_center_box("PAUSED", "اضغط P أو Space للمتابعة", "#FFB86B")
+
+        if self.game_over:
+            c.create_rectangle(0, 0, WIDTH, HEIGHT, fill="#050814", stipple="gray50", outline="")
+            c.create_text(WIDTH // 2, 235, text="GAME OVER", fill="#FF6B6B", font=("Consolas", 36, "bold"))
+            c.create_text(WIDTH // 2, 292, text=f"SCORE  {self.score}", fill="#F4FAFF", font=("Consolas", 22, "bold"))
+            c.create_text(WIDTH // 2, 328, text=f"BEST  {self.high_score}", fill="#FFD166", font=("Consolas", 16, "bold"))
+            c.create_text(WIDTH // 2, 372, text="Space/Click = إعادة اللعب", fill="#D7ECFF", font=("Consolas", 12))
+            c.create_text(WIDTH // 2, 397, text="R = رجوع   D = صعوبة   C = معايرة", fill="#9BD7FF", font=("Consolas", 11))
+
+    def draw_center_box(self, title, body, color):
+        c = self.canvas
+        x1, y1, x2, y2 = 28, 165, WIDTH - 28, 445
+        c.create_rectangle(x1 + 3, y1 + 3, x2 + 3, y2 + 3, fill="#050814", outline="", stipple="gray25")
+        c.create_rectangle(x1, y1, x2, y2, fill="#0F1A2E", outline=color, width=2)
+        c.create_line(x1 + 12, y1 + 12, x2 - 12, y1 + 12, fill=color, width=1)
+        c.create_line(x1 + 12, y2 - 12, x2 - 12, y2 - 12, fill=color, width=1)
+        c.create_text(WIDTH // 2, y1 + 42, text=title, fill="#F4FAFF", font=("Consolas", 28, "bold"))
+        c.create_text(WIDTH // 2, y1 + 160, text=body, fill="#D7ECFF", font=("Consolas", 11), justify="center")
+
+
+def main():
+    root = tk.Tk()
+    root.update_idletasks()
+    x = (root.winfo_screenwidth() // 2) - (WIDTH // 2)
+    y = (root.winfo_screenheight() // 2) - (HEIGHT // 2)
+    root.geometry(f"{WIDTH}x{HEIGHT}+{x}+{y}")
+    app = FlappyBirdApp(root)
+
+    def on_close():
+        app.running = False
+        app.save_settings()
+        app.sensor.stop()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
