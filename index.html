@@ -3,6 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0b1020" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
   <title>Flappy.Code</title>
   <style>
     :root { color-scheme: dark; }
@@ -97,12 +104,16 @@
 
   // Bird is drawn as a small 2D yellow bird (no image needed)
 
+  const MAX_LIVES = 5;
+
   const state = {
     started: false,
     paused: false,
     gameOver: false,
     score: 0,
     level: 1,
+    lives: MAX_LIVES,
+    invulnUntil: 0,
     t: 0,
     lastTs: 0,
     spawnTimer: 0,
@@ -162,6 +173,8 @@
     state.gameOver = false;
     state.score = 0;
     state.level = 1;
+    state.lives = MAX_LIVES;
+    state.invulnUntil = 0;
     state.t = 0;
     state.spawnTimer = 0;
     state.birdY = H/2;
@@ -430,6 +443,21 @@
     if (state.score > highScore) { highScore = state.score; localStorage.setItem('flappy_code_highscore', String(highScore)); }
   }
 
+  function takeHit(){
+    if (state.gameOver || state.won) return true;
+    if (state.t < state.invulnUntil) return false; // post-hit invulnerability
+    state.lives -= 1;
+    if (state.lives <= 0) {
+      state.lives = 0;
+      triggerGameOver();
+      return true;
+    }
+    state.invulnUntil = state.t + 1.8;
+    state.birdV = -4.5; // small bounce up
+    showFlash('💔 ضربة! تبقى ' + state.lives + ' قلوب', 1.2);
+    return false;
+  }
+
   function enterLevel(lvl){
     state.level = lvl;
     if (lvl===2){
@@ -507,8 +535,24 @@
     else updateLevel3(step);
 
     // bounds
-    if (state.birdY - state.birdR <= 0) { state.birdY = state.birdR; triggerGameOver(); }
-    if (state.birdY + state.birdR >= H-GROUND_H) { state.birdY = H-GROUND_H-state.birdR; triggerGameOver(); }
+    if (state.birdY - state.birdR <= 0) {
+      state.birdY = state.birdR + 2;
+      if (state.t >= state.invulnUntil) {
+        state.birdV = 2;
+        if (takeHit()) return;
+      } else {
+        state.birdV = 1.5;
+      }
+    }
+    if (state.birdY + state.birdR >= H-GROUND_H) {
+      state.birdY = H-GROUND_H-state.birdR - 2;
+      if (state.t >= state.invulnUntil) {
+        state.birdV = -5;
+        if (takeHit()) return;
+      } else {
+        state.birdV = -3;
+      }
+    }
   }
 
   function updateLevel1(step){
@@ -568,7 +612,13 @@
       }
       if (bt < gapTop || bb > gapBottom){
         if (state.t < state.shieldUntil){ p.x = -9999; showFlash('PIPE SMASH!',0.6); continue; }
-        triggerGameOver(); return;
+        if (state.t < state.invulnUntil) continue;
+        const dead = takeHit();
+        if (dead) return;
+        // nudge bird toward gap to help recover
+        state.birdY = clamp(p.gapY, state.birdR+12, H-GROUND_H-state.birdR-12);
+        state.birdV = -3;
+        continue;
       }
     }
 
@@ -605,7 +655,14 @@
       if (age > 0.45){
         if (bb > l.y-7 && bt < l.y+7){
           if (n < state.shieldUntil) continue;
-          triggerGameOver(); return;
+          if (n < state.invulnUntil) continue;
+          const dead = takeHit();
+          if (dead) return;
+          // push bird away from laser
+          state.birdY += (state.birdY < l.y ? -35 : 35);
+          state.birdY = clamp(state.birdY, state.birdR+12, H-GROUND_H-state.birdR-12);
+          state.birdV = (state.birdY < l.y ? -4 : 2);
+          return;
         }
       }
     }
@@ -702,7 +759,13 @@
       }
       if (hit){
         if (n < state.shieldUntil){ o.x=-9999; o.y=-9999; showFlash('OBSTACLE SMASH!',0.6); continue; }
-        triggerGameOver(); return;
+        if (n < state.invulnUntil) continue;
+        const dead = takeHit();
+        if (dead) return;
+        // remove the obstacle that hit us so we don't get stuck
+        o.x = -9999; o.y = -9999;
+        state.birdV = -3;
+        return;
       }
     }
   }
@@ -805,7 +868,11 @@
       const rr = (s.r || 8) + state.birdR*0.8;
       if (Math.sqrt(dx*dx+dy*dy) < rr){
         if (n < state.shieldUntil){ s.x=-9999; s.life=0; showFlash('BLOCKED!',0.4); continue; }
-        triggerGameOver(); return;
+        if (n < state.invulnUntil) continue;
+        s.x=-9999; s.life=0;
+        const dead = takeHit();
+        if (dead) return;
+        return;
       }
     }
     state.coreShots = state.coreShots.filter(s=>s.life>0 && s.x>-100);
@@ -814,7 +881,16 @@
     const dx=BIRD_X-boss.x, dy=state.birdY-boss.y;
     if (Math.sqrt(dx*dx+dy*dy) < 38 + state.birdR*0.6){
       if (n < state.shieldUntil){ state.bossHP -= 1; state.shieldUntil = 0; state.bossInvulUntil=n+0.2; showFlash(`BODY HIT! HP ${state.bossHP}/${state.bossMaxHP}`,0.5); if(state.bossHP<=0){winGame();return;} }
-      else { triggerGameOver(); return; }
+      else if (n < state.invulnUntil) {
+        state.birdY = clamp(state.birdY - 30, state.birdR+12, H-GROUND_H-state.birdR-12);
+        state.birdV = -4;
+      } else {
+        const dead = takeHit();
+        if (dead) return;
+        state.birdY = clamp(state.birdY - 60, state.birdR+12, H-GROUND_H-state.birdR-12);
+        state.birdV = -5;
+        return;
+      }
     }
   }
 
@@ -1133,6 +1209,11 @@
 
   function drawBird(){
     const x=BIRD_X, y=state.birdY, r=state.birdR;
+    // blink during post-hit invulnerability
+    if (state.t < state.invulnUntil && Math.floor(state.t * 14) % 2 === 0) {
+      if (state.t < state.shieldUntil){ ctx.strokeStyle='#7DF9FF'; ctx.lineWidth=3; circle(x,y,r+12); ctx.stroke(); ctx.strokeStyle='#00D4FF'; ctx.lineWidth=2; circle(x,y,r+8); ctx.stroke(); }
+      return;
+    }
     if (state.t < state.shieldUntil){ ctx.strokeStyle='#7DF9FF'; ctx.lineWidth=3; circle(x,y,r+12); ctx.stroke(); ctx.strokeStyle='#00D4FF'; ctx.lineWidth=2; circle(x,y,r+8); ctx.stroke(); }
 
     // classic 2D flappy-style yellow bird
@@ -1191,6 +1272,13 @@
 
     ctx.textAlign='left'; ctx.fillStyle='#D7ECFF'; ctx.font='10px Consolas';
     ctx.fillText(`Difficulty: ${diffName} (${diff().label})   Shield: S / زر الدرع`, 10, 20);
+
+    // hearts / lives
+    ctx.textAlign='left';
+    ctx.font='18px Arial';
+    let hearts = '';
+    for (let i=0;i<MAX_LIVES;i++) hearts += (i < state.lives ? '❤️' : '🤍');
+    ctx.fillText(hearts, 10, 44);
 
     const effects=[];
     if (state.t<state.mirrorUntil) effects.push(`MIRROR ${Math.ceil(state.mirrorUntil-state.t)}s`);
@@ -1299,6 +1387,13 @@
 
   reset(false);
   requestAnimationFrame(loop);
+
+  // Register service worker (for PWA / APK packaging)
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+  }
 })();
 </script>
 </body>
