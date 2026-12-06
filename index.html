@@ -216,7 +216,7 @@
     if (state.score>=15 && Math.random()<0.45) moving=true;
     if (state.score>=15 && Math.random()<0.25) breathe=true;
     if (state.score>=5 && Math.random()<0.22) { kind='glitch'; moving=false; breathe=false; }
-    const p = {x, gapY, baseGapY:gapY, gap, baseGap:gap, passed:false, kind, moving, breathe, phase:rand(0,Math.PI*2)};
+    const p = {x, gapY, baseGapY:gapY, gap, baseGap:gap, passed:false, kind, moving, breathe, phase:rand(0,Math.PI*2), glitchClaimed:false};
     if (kind==='normal' && Math.random()<0.35) {
       state.pickups.push({x:x+37, y:gapY, type:choice(['slow','fast','shrink','grow','shield']), taken:false, phase:rand(0,Math.PI*2)});
     }
@@ -333,7 +333,13 @@
       if (state.finalBoss) shootPlayerBullet();
       skipReleaseFlap = true; // already jumped
     } else {
-      skipReleaseFlap = wasInactive; // don't flap again on release of the starting tap
+      // Mouse click during boss: shoot immediately (even if mouse moved)
+      if (!wasInactive && state.pointerKind === 'mouse' && state.finalBoss && state.started && !state.paused && !state.gameOver && !state.won && state.t >= state.countdownUntil) {
+        shootPlayerBullet();
+        skipReleaseFlap = true;
+      } else {
+        skipReleaseFlap = wasInactive; // don't flap again on release of the starting tap
+      }
     }
     state.touching = true;
     lastClientY = e.clientY;
@@ -344,14 +350,16 @@
   canvas.addEventListener('pointermove', (e) => {
     const rect = canvas.getBoundingClientRect();
     if (state.touching && state.pointerKind !== 'mouse') {
-      // Relative drag: your finger moves the bird smoothly (like the hand sensor)
+      // Relative drag: only after intentional movement (prevents accidental jump cancel)
       const dy = (e.clientY - lastClientY) * (H / rect.height);
       lastClientY = e.clientY;
       tapMoved += Math.abs(dy);
-      let ny = state.birdY + dy;
-      if (now() < state.mirrorUntil) ny = state.birdY - dy; // mirror mode inverts
-      state.birdY = clamp(ny, state.birdR + 12, H - GROUND_H - state.birdR - 12);
-      state.birdV = 0;
+      if (tapMoved > 12) {
+        let ny = state.birdY + dy;
+        if (state.t < state.mirrorUntil) ny = state.birdY - dy; // mirror mode inverts
+        state.birdY = clamp(ny, state.birdR + 12, H - GROUND_H - state.birdR - 12);
+        state.birdV = 0;
+      }
     } else if (state.pointerKind === 'mouse') {
       state.pointerY = (e.clientY - rect.top) * (H / rect.height);
       state.pointerActive = true;
@@ -467,7 +475,7 @@
     state.birdR = activeRadius();
 
     // control: touch uses direct drag (smooth), mouse uses hover position
-    if (state.touching && state.pointerKind !== 'mouse' && tapMoved > 10) {
+    if (state.touching && state.pointerKind !== 'mouse' && tapMoved > 12) {
       // active drag: bird follows finger (position already updated in pointermove)
       state.birdV = 0;
     } else if (state.pointerActive && state.pointerY != null && !(state.touching && state.pointerKind !== 'mouse')) {
@@ -484,6 +492,7 @@
     } else {
       // tap jump / gravity mode (also applies when touch is just a quick tap)
       state.birdV += 0.45 * step;
+      state.birdV = Math.min(state.birdV, 9); // cap fall speed for smoother feel
       state.birdY += state.birdV * step;
     }
 
@@ -543,7 +552,20 @@
       const gapBottom = p.gapY + p.gap/2;
       const overlap = br>px1 && bl<px2;
       if (!overlap) continue;
-      if (p.kind==='glitch') continue;
+      if (p.kind==='glitch') {
+        // touching the body of a glitch pipe gives +3 once (and blocks the extra pass point)
+        if (bt < gapTop || bb > gapBottom){
+          if (!p.glitchClaimed){
+            p.glitchClaimed = true;
+            p.passed = true; // prevent extra +1 on pass
+            state.score += 3;
+            showFlash('GLITCH +3!', 1);
+            if (state.score > highScore) { highScore = state.score; localStorage.setItem('flappy_code_highscore', String(highScore)); }
+          }
+          // glitch body is passable (no game over)
+        }
+        continue; // passing through the gap gives normal +1 via awardPass()
+      }
       if (bt < gapTop || bb > gapBottom){
         if (state.t < state.shieldUntil){ p.x = -9999; showFlash('PIPE SMASH!',0.6); continue; }
         triggerGameOver(); return;
