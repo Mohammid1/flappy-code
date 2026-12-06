@@ -95,12 +95,7 @@
   let diffName = 'Normal';
   let highScore = Number(localStorage.getItem('flappy_code_highscore') || 0);
 
-  // Bird sprite (uploaded as bird.jpg next to index.html)
-  const birdImg = new Image();
-  birdImg.src = 'bird.jpg';
-  let birdImgReady = false;
-  birdImg.onload = () => { birdImgReady = true; };
-  birdImg.onerror = () => { birdImgReady = false; };
+  // Bird is drawn as a small 2D yellow bird (no image needed)
 
   const state = {
     started: false,
@@ -143,8 +138,11 @@
     finalBoss: false,
     finalBossTriggered: false,
     finalBossUntil: 0,
-    coreHits: 0,
-    coreInvulUntil: 0,
+    bossHP: 30,
+    bossMaxHP: 30,
+    bossInvulUntil: 0,
+    playerShots: [],
+    lastPlayerShotAt: 0,
     coreShots: [],
     nextShotAt: 0,
     won: false,
@@ -181,7 +179,9 @@
     state.flash=''; state.flashUntil=0;
     state.eraIndex=0; state.eraChangeAt=0; state.nextObstacleAt=0; state.nextLaserAt=0;
     state.finalBoss=false; state.finalBossTriggered=false; state.finalBossUntil=0;
-    state.coreHits=0; state.coreInvulUntil=0; state.coreShots=[]; state.nextShotAt=0;
+    state.bossHP=30; state.bossMaxHP=30; state.bossInvulUntil=0;
+    state.playerShots=[]; state.lastPlayerShotAt=0;
+    state.coreShots=[]; state.nextShotAt=0;
     state.won=false; state.endless=false; state.gameOverRealAt=0; state.countdownUntil=0;
     state.codeBits = Array.from({length:18}, () => newCodeBit());
     state.pipes.push(makePipe(WIDTH_START()));
@@ -194,7 +194,13 @@
   }
 
   function diff(){ return DIFFS[diffName]; }
-  function levelForScore(s){ return s>=50?3:(s>=25?2:1); }
+  function levelForScore(s){
+    if (state.finalBossTriggered || state.finalBoss) return 3;
+    if (s >= 150) return 3;
+    if (s >= 90) return 3;
+    if (s >= 40) return 2;
+    return 1;
+  }
   function eraName(){ return ["PREHISTORIC","CYBER CITY","SPACE"][state.eraIndex % 3]; }
 
   function showFlash(msg, sec=1.4){ state.flash = msg; state.flashUntil = state.t + sec; }
@@ -217,6 +223,14 @@
     return p;
   }
 
+  function shootPlayerBullet(){
+    if (!state.finalBoss || state.won || state.gameOver) return;
+    const n = state.t;
+    if (n - state.lastPlayerShotAt < 0.18) return; // fire rate
+    state.lastPlayerShotAt = n;
+    state.playerShots.push({x: BIRD_X + 18, y: state.birdY, vx: 7.5, r: 5});
+  }
+
   function startOrFlap(){
     if (state.won) return;
     if (!state.started) {
@@ -235,6 +249,8 @@
     }
     if (state.paused) { state.paused=false; return; }
     if (state.t < state.countdownUntil) return; // wait for countdown
+    // during boss fight, tap also shoots
+    if (state.finalBoss) shootPlayerBullet();
     // flap fallback
     state.birdV = -7.8;
   }
@@ -311,9 +327,10 @@
 
     const wasInactive = (!state.started || state.gameOver || state.paused);
     if (wasInactive) startOrFlap();
-    // Mobile tap: jump immediately (easy jump)
+    // Mobile tap: jump immediately (easy jump) + shoot in boss
     if (!wasInactive && state.pointerKind !== 'mouse' && state.started && !state.paused && !state.gameOver && !state.won && state.t >= state.countdownUntil) {
       state.birdV = -7.8;
+      if (state.finalBoss) shootPlayerBullet();
       skipReleaseFlap = true; // already jumped
     } else {
       skipReleaseFlap = wasInactive; // don't flap again on release of the starting tap
@@ -363,7 +380,10 @@
 
   function currentSpeed(){
     let speed = diff().pipeSpeed;
-    if (state.level===1) speed += Math.min(1.4, state.score*0.04);
+    // gradual ramp across the whole game up to 150
+    const progress = clamp(state.score / 150, 0, 1);
+    speed += progress * 2.2;
+    if (state.level===1) speed += Math.min(0.6, state.score*0.015);
     if (state.t < state.fastUntil) speed *= 1.7;
     else if (state.t < state.slowUntil) speed *= 0.55;
     return speed;
@@ -438,8 +458,9 @@
       state.blackoutCdUntil=n+4.5+15; // 15s cooldown after it ends
       showFlash('RADAR BLACKOUT!',1.8);
     }
-    // final boss at score 75 in level 3
-    if (state.level===3 && !state.endless && !state.finalBoss && !state.finalBossTriggered && state.score>=75){
+    // final boss at score 150
+    if (!state.endless && !state.finalBoss && !state.finalBossTriggered && state.score>=150){
+      state.level = 3;
       startFinalBoss();
     }
 
@@ -501,9 +522,8 @@
       const right = p.x + 74;
       if (!p.passed && right < BIRD_X - state.birdR){
         p.passed = true;
-        if (p.kind==='glitch'){ state.score += 3; showFlash('GLITCH BONUS +3!', 1); }
-        else { awardPass(); }
-        if (state.score > highScore) { highScore = state.score; localStorage.setItem('flappy_code_highscore', String(highScore)); }
+        // no bonus points for glitch pipe; just pass
+        awardPass();
       }
     }
 
@@ -544,8 +564,8 @@
       else if (roll < 0.4) y = rand(H-GROUND_H-90, H-GROUND_H-30); // near bottom
       else y = rand(40, H-GROUND_H-40); // anywhere
       state.lasers.push({y, born:n, duration:1.2, scored:false});
-      const gap = Math.max(0.35, 0.85 - (state.score-25)*0.01);
-      state.nextLaserAt = n + rand(gap, gap+0.35);
+      const gap = Math.max(0.18, 0.75 - (state.score-40)*0.012);
+      state.nextLaserAt = n + rand(gap, gap+0.25);
       // occasionally add a second laser to force movement
       if (Math.random() < 0.25 && state.score > 30) {
         const y2 = clamp(y + (Math.random()<0.5?-1:1)*rand(90,160), 35, H-GROUND_H-35);
@@ -619,7 +639,7 @@
       state.nextObstacleAt = n + rand(base, base+0.5);
     }
 
-    let speed = diff().pipeSpeed + 0.8 + Math.min(state.endless?4.0:2.0, (state.score-50)*0.03);
+    let speed = diff().pipeSpeed + 1.0 + Math.min(state.endless?5.0:3.2, (state.score-90)*0.04);
     if (n < state.fastUntil) speed *= 1.5; else if (n < state.slowUntil) speed *= 0.6;
 
     // move obstacles by kind
@@ -665,22 +685,25 @@
     }
   }
 
-  // ---------- Final boss: TIME CORE ----------
+  // ---------- Final boss: SPIDER ----------
   function finalCorePos(){
-    return { x: W-100 + Math.sin(state.t*1.2)*15, y: (H-GROUND_H)/2 + Math.sin(state.t*1.8)*120 };
+    return { x: W-105 + Math.sin(state.t*1.1)*18, y: (H-GROUND_H)/2 + Math.sin(state.t*1.7)*140 };
   }
 
   function startFinalBoss(){
     state.finalBoss = true;
     state.finalBossTriggered = true;
-    state.finalBossUntil = state.t + 15;
-    state.coreHits = 0;
-    state.coreInvulUntil = 0;
-    state.coreShots = [];
-    state.nextShotAt = state.t + 0.8;
+    state.finalBossUntil = 0;
+    state.bossHP = 30;
+    state.bossMaxHP = 30;
+    state.bossInvulUntil = 0;
+    state.playerShots = [];
+    state.lastPlayerShotAt = 0;
+    state.coreShots = []; // enemy projectiles
+    state.nextShotAt = state.t + 0.6;
     state.obstacles = [];
     state.pickups = [];
-    showFlash('FINAL: TIME CORE!', 2);
+    showFlash('BOSS: SPIDER KING!', 2);
   }
 
   function winGame(){
@@ -688,59 +711,92 @@
     state.won = true;
     state.finalBoss = false;
     state.coreShots = [];
+    state.playerShots = [];
     state.flash = ''; state.flashUntil = 0;
     if (state.score > highScore){ highScore = state.score; localStorage.setItem('flappy_code_highscore', String(highScore)); }
   }
 
+  function spawnSpiderAttack(){
+    const boss = finalCorePos();
+    const dx = BIRD_X - boss.x;
+    const dy = state.birdY - boss.y;
+    const len = Math.max(1, Math.hypot(dx,dy));
+    const ux = dx/len, uy = dy/len;
+    const type = choice(['laser','ball','arrow','web']);
+    if (type === 'laser') {
+      state.coreShots.push({type:'laser', x:boss.x, y:boss.y, vx:ux*7.5, vy:uy*7.5, r:5, life:2.5});
+    } else if (type === 'ball') {
+      for (let i=-1;i<=1;i++){
+        const a = Math.atan2(uy,ux) + i*0.22;
+        state.coreShots.push({type:'ball', x:boss.x, y:boss.y, vx:Math.cos(a)*4.2, vy:Math.sin(a)*4.2, r:9, life:4});
+      }
+    } else if (type === 'arrow') {
+      state.coreShots.push({type:'arrow', x:boss.x, y:boss.y, vx:ux*8.5, vy:uy*8.5, r:6, life:2.5, ang:Math.atan2(uy,ux)});
+    } else {
+      // web: slow but sticky/tricky
+      state.coreShots.push({type:'web', x:boss.x, y:boss.y, vx:ux*3.0, vy:uy*3.0, r:16, life:5});
+    }
+  }
+
   function updateFinalBoss(step){
     const n = state.t;
-    const core = finalCorePos();
+    const boss = finalCorePos();
 
-    // spawn aimed shots
+    // boss attacks (hard / lvl100 feel)
     if (n >= state.nextShotAt){
-      const sp = 2.6;
-      const dx = BIRD_X - core.x, dy = state.birdY - core.y;
-      const len = Math.max(1, Math.hypot(dx,dy));
-      const count = state.score >= 90 ? 2 : 1;
-      for (let i=0;i<count;i++){
-        state.coreShots.push({x:core.x, y:core.y, vx:dx/len*sp + rand(-0.4,0.4), vy:dy/len*sp + rand(-0.5,0.5), r:9});
-      }
-      state.nextShotAt = n + rand(0.7, 1.1);
+      spawnSpiderAttack();
+      // extra attack chance to make it very hard
+      if (Math.random() < 0.45) spawnSpiderAttack();
+      state.nextShotAt = n + rand(0.35, 0.75);
     }
 
+    // move enemy shots
     state.coreShots = state.coreShots.filter(s=>{
-      s.x += s.vx*step; s.y += s.vy*step;
-      return s.x > -40 && s.y > -40 && s.y < H+40;
+      s.x += s.vx*step; s.y += s.vy*step; s.life -= dtStepToSec(step);
+      // webs drift a bit
+      if (s.type==='web'){ s.vy += Math.sin(n*3 + s.x*0.01)*0.02*step; }
+      return s.life > 0 && s.x > -80 && s.x < W+80 && s.y > -80 && s.y < H+80;
     });
 
-    // shot collisions
+    // move player shots
+    state.playerShots = state.playerShots.filter(s=>{
+      s.x += s.vx*step;
+      return s.x < W+60;
+    });
+
+    // player shots hit boss
+    for (const s of state.playerShots){
+      const dx=s.x-boss.x, dy=s.y-boss.y;
+      if (Math.sqrt(dx*dx+dy*dy) < 34 && n >= state.bossInvulUntil){
+        s.x = 9999;
+        state.bossHP -= 1;
+        state.bossInvulUntil = n + 0.05;
+        showFlash(`HIT! HP ${state.bossHP}/${state.bossMaxHP}`, 0.4);
+        if (state.bossHP <= 0){ winGame(); return; }
+      }
+    }
+    state.playerShots = state.playerShots.filter(s=>s.x < W+80);
+
+    // enemy shot hits player
     for (const s of state.coreShots){
       const dx=BIRD_X-s.x, dy=state.birdY-s.y;
-      if (Math.sqrt(dx*dx+dy*dy) < s.r + state.birdR*0.85){
-        if (n < state.shieldUntil){ s.x=-9999; showFlash('BLOCKED!',0.5); continue; }
+      const rr = (s.r || 8) + state.birdR*0.8;
+      if (Math.sqrt(dx*dx+dy*dy) < rr){
+        if (n < state.shieldUntil){ s.x=-9999; s.life=0; showFlash('BLOCKED!',0.4); continue; }
         triggerGameOver(); return;
       }
     }
-    state.coreShots = state.coreShots.filter(s=>s.x>-100);
+    state.coreShots = state.coreShots.filter(s=>s.life>0 && s.x>-100);
 
-    // core contact: shield = damage the core, no shield = death
-    const dx=BIRD_X-core.x, dy=state.birdY-core.y;
-    const dist=Math.sqrt(dx*dx+dy*dy);
-    if (dist < 36 + state.birdR*0.85 && n >= state.coreInvulUntil){
-      if (n < state.shieldUntil){
-        state.coreHits++;
-        state.shieldUntil = 0; // consume shield on hit
-        state.coreInvulUntil = n + 1.2;
-        showFlash(`CORE HIT ${state.coreHits}/3!`, 1.0);
-        if (state.coreHits >= 3){ winGame(); return; }
-      } else {
-        triggerGameOver(); return;
-      }
+    // contact with boss body
+    const dx=BIRD_X-boss.x, dy=state.birdY-boss.y;
+    if (Math.sqrt(dx*dx+dy*dy) < 38 + state.birdR*0.6){
+      if (n < state.shieldUntil){ state.bossHP -= 1; state.shieldUntil = 0; state.bossInvulUntil=n+0.2; showFlash(`BODY HIT! HP ${state.bossHP}/${state.bossMaxHP}`,0.5); if(state.bossHP<=0){winGame();return;} }
+      else { triggerGameOver(); return; }
     }
-
-    // survive 15s = also win
-    if (n >= state.finalBossUntil) winGame();
   }
+
+  function dtStepToSec(step){ return step/60; }
 
   // Drawing helpers
   function lerp(a,b,t){ return a+(b-a)*t; }
@@ -854,7 +910,8 @@
       const gapTop=p.gapY-gap/2, gapBottom=p.gapY+gap/2;
       const blackout = state.t < state.blackoutUntil;
       const near = Math.abs((x1+37)-BIRD_X) < 130 && Math.abs(p.gapY-state.birdY) < 180;
-      let body='#1E2F45', edge='#5EE7FF', inner='#263B57', glow='#00B7D6';
+      // classic flappy-style green pipes
+      let body='#74BF2E', edge='#3E7A14', inner='#8FD646', glow='#B5F27A';
       if (p.kind==='glitch'){ edge = (Math.floor(state.t*12)%2===0)?'#FF5CF1':'#7DF9FF'; body='#2A1838'; inner='#3A1F4A'; glow=edge; }
       else if (blackout){ body='#0B1220'; inner='#0E1828'; edge = near?'#4BE7FF':'#1A2B3D'; glow=near?'#4BE7FF':'#101A28'; }
 
@@ -864,21 +921,37 @@
   }
   function drawPipeSegment(x1,top,x2,bottom,body,edge,inner,glow,capBottom,isGlitch,blackout){
     if (bottom<=top) return;
-    ctx.fillStyle=body; ctx.strokeStyle=edge; ctx.lineWidth=2;
-    ctx.fillRect(x1,top,x2-x1,bottom-top); ctx.strokeRect(x1,top,x2-x1,bottom-top);
-    ctx.fillStyle=inner; ctx.fillRect(x1+8, top+(top===0?0:10), (x2-x1)-16, (bottom-top)-(capBottom?10:10));
+    const w = (x2-x1);
+    const capH = 26;         // cap height
+    const capOver = 7;       // cap sticks out on each side
+
+    // body (plain rectangle)
+    ctx.fillStyle=body; ctx.strokeStyle=edge; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.rect(x1, top, w, bottom-top); ctx.fill(); ctx.stroke();
+
+    // light stripe on the left of the body
+    if (!isGlitch && !blackout){
+      ctx.fillStyle=inner;
+      ctx.fillRect(x1+7, top, 9, bottom-top);
+      ctx.fillStyle=glow;
+      ctx.fillRect(x1+8, top, 3, bottom-top);
+    }
+
+    // cap at the gap end (wider than the body — classic look)
+    const capY = capBottom ? (bottom - capH) : top;
+    const cx = (x1+x2)/2;
+    ctx.fillStyle=body; ctx.strokeStyle=edge; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.rect(x1-capOver, capY, w+capOver*2, capH); ctx.fill(); ctx.stroke();
+    if (!isGlitch && !blackout){
+      ctx.fillStyle=inner; ctx.fillRect(x1-capOver+6, capY+4, 10, capH-8);
+      ctx.fillStyle=glow;  ctx.fillRect(x1-capOver+7, capY+4, 3, capH-8);
+    }
+
     if (isGlitch){
       ctx.strokeStyle=edge; ctx.lineWidth=1;
-      for(let i=0;i<4;i++){ const yy=top+12+i*26; if(yy<bottom-12) line(x1+10,yy,x2-10,yy); }
-      ctx.fillStyle=edge; ctx.font='bold 10px Consolas'; ctx.textAlign='center'; ctx.fillText('GLITCH',(x1+x2)/2,(top+bottom)/2); ctx.textAlign='left';
-    } else {
-      ctx.strokeStyle=glow; ctx.lineWidth=2; line(x1+6,top+4,x1+6,bottom-4); line(x2-6,top+4,x2-6,bottom-4);
-      ctx.strokeStyle= blackout ? '#223848' : '#3A6C86'; ctx.lineWidth=1;
-      for(let yy=top+14; yy<bottom-10; yy+=28) line(x1+12,yy,x2-12,yy);
+      for(let i=0;i<4;i++){ const yy=top+18+i*26; if(yy<bottom-18) line(x1+12,yy,x2-12,yy); }
+      ctx.fillStyle=edge; ctx.font='bold 10px Consolas'; ctx.textAlign='center'; ctx.fillText('GLITCH',cx,(top+bottom)/2); ctx.textAlign='left';
     }
-    const capTop = capBottom ? bottom-18 : top;
-    ctx.fillStyle='#223A55'; ctx.strokeStyle=edge; ctx.lineWidth=2;
-    ctx.fillRect(x1-6,capTop,(x2-x1)+12,18); ctx.strokeRect(x1-6,capTop,(x2-x1)+12,18);
   }
 
   function drawPickups(){
@@ -964,49 +1037,127 @@
   }
 
   function drawFinalBoss(){
-    const core = finalCorePos();
-    // shots
+    const boss = finalCorePos();
+
+    // enemy projectiles
     for(const s of state.coreShots){
-      ctx.fillStyle='#FFB3C1'; circle(s.x,s.y,s.r); ctx.fill();
-      ctx.strokeStyle='#FF4D6D'; ctx.lineWidth=2; ctx.stroke();
+      if (s.type==='laser'){
+        ctx.strokeStyle='#FF2D55'; ctx.lineWidth=3; line(s.x, s.y, s.x - s.vx*2, s.y - s.vy*2);
+        ctx.fillStyle='#FF8FA3'; circle(s.x,s.y,4); ctx.fill();
+      } else if (s.type==='ball'){
+        ctx.fillStyle='#8B0000'; circle(s.x,s.y,s.r); ctx.fill();
+        ctx.strokeStyle='#FF4D4D'; ctx.lineWidth=2; ctx.stroke();
+      } else if (s.type==='arrow'){
+        ctx.save(); ctx.translate(s.x,s.y); ctx.rotate(s.ang||0);
+        ctx.fillStyle='#D7ECFF'; ctx.fillRect(-10,-2,20,4);
+        ctx.fillStyle='#FF4D4D'; ctx.beginPath(); ctx.moveTo(10,0); ctx.lineTo(2,-5); ctx.lineTo(2,5); ctx.closePath(); ctx.fill();
+        ctx.restore();
+      } else { // web
+        ctx.strokeStyle='#E6F3FF'; ctx.lineWidth=1.5;
+        circle(s.x,s.y,s.r); ctx.stroke();
+        line(s.x-s.r,s.y,s.x+s.r,s.y); line(s.x,s.y-s.r,s.x,s.y+s.r);
+        line(s.x-s.r*0.7,s.y-s.r*0.7,s.x+s.r*0.7,s.y+s.r*0.7);
+        line(s.x-s.r*0.7,s.y+s.r*0.7,s.x+s.r*0.7,s.y-s.r*0.7);
+      }
     }
-    // core
-    const pulse = 1 + Math.sin(state.t*6)*0.08;
-    ctx.save(); ctx.translate(core.x,core.y); ctx.scale(pulse,pulse);
-    ctx.strokeStyle='#7DF9FF'; ctx.lineWidth=3; circle(0,0,34); ctx.stroke();
-    ctx.strokeStyle='#D45CFF'; ctx.lineWidth=2; circle(0,0,24); ctx.stroke();
-    ctx.fillStyle='#1A103A'; circle(0,0,18); ctx.fill();
-    ctx.fillStyle='#FF6B6B'; ctx.font='bold 12px Consolas'; ctx.textAlign='center'; ctx.fillText('CORE',0,4);
+
+    // player bullets
+    for(const s of state.playerShots){
+      ctx.fillStyle='#FFD93B'; circle(s.x,s.y,s.r); ctx.fill();
+      ctx.strokeStyle='#FFF3A0'; ctx.lineWidth=1.5; ctx.stroke();
+    }
+
+    // spider boss
+    ctx.save(); ctx.translate(boss.x,boss.y);
+    // legs
+    ctx.strokeStyle='#1a1a1a'; ctx.lineWidth=3;
+    for (let side of [-1,1]){
+      for (let i=0;i<4;i++){
+        const yy = -18 + i*12;
+        const knee = 26 + i*3;
+        ctx.beginPath();
+        ctx.moveTo(side*16, yy);
+        ctx.lineTo(side*knee, yy-10);
+        ctx.lineTo(side*(knee+10), yy+10);
+        ctx.stroke();
+      }
+    }
+    // body
+    ctx.fillStyle='#111'; ctx.strokeStyle='#2a2a2a'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.ellipse(0,0,28,22,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    // head
+    ctx.fillStyle='#151515'; ctx.beginPath(); ctx.ellipse(-18,0,16,14,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    // red eyes
+    const eyeGlow = 0.6 + Math.sin(state.t*6)*0.4;
+    for (const [ex,ey,er] of [[-26,-6,4],[-18,-8,3.5],[-26,4,3],[-18,7,3.2],[-12,-4,2.5],[-12,4,2.5]]){
+      ctx.fillStyle=`rgba(255,${Math.floor(40+eyeGlow*40)},40,1)`;
+      circle(ex,ey,er); ctx.fill();
+      ctx.fillStyle='#ff0000'; circle(ex,ey,er*0.45); ctx.fill();
+    }
+    // fangs
+    ctx.strokeStyle='#cfcfcf'; ctx.lineWidth=2;
+    line(-30,10,-34,18); line(-22,12,-24,20);
     ctx.restore();
-    // progress
-    const left = Math.max(0, Math.ceil(state.finalBossUntil - state.t));
-    ctx.fillStyle='#D7ECFF'; ctx.font='bold 11px Consolas'; ctx.textAlign='center';
-    ctx.fillText(`Hits ${state.coreHits}/3  |  Survive ${left}s`, W/2, 136); ctx.textAlign='left';
+
+    // HP bar
+    const barW = 220, barX = W/2-barW/2, barY = 132;
+    ctx.fillStyle='#2a0a0a'; ctx.fillRect(barX,barY,barW,12);
+    ctx.fillStyle='#ff2d55'; ctx.fillRect(barX,barY,barW*(Math.max(0,state.bossHP)/state.bossMaxHP),12);
+    ctx.strokeStyle='#FF8FA3'; ctx.lineWidth=1.5; ctx.strokeRect(barX,barY,barW,12);
+    ctx.fillStyle='#F4FAFF'; ctx.font='bold 10px Consolas'; ctx.textAlign='center';
+    ctx.fillText(`SPIDER HP ${Math.max(0,state.bossHP)}/${state.bossMaxHP}  (اضغط/انقر لإطلاق النار)`, W/2, 128);
+    ctx.textAlign='left';
   }
 
   function drawBird(){
     const x=BIRD_X, y=state.birdY, r=state.birdR;
-    if (state.t < state.shieldUntil){ ctx.strokeStyle='#7DF9FF'; ctx.lineWidth=3; circle(x,y,r+14); ctx.stroke(); ctx.strokeStyle='#00D4FF'; ctx.lineWidth=2; circle(x,y,r+10); ctx.stroke(); }
+    if (state.t < state.shieldUntil){ ctx.strokeStyle='#7DF9FF'; ctx.lineWidth=3; circle(x,y,r+12); ctx.stroke(); ctx.strokeStyle='#00D4FF'; ctx.lineWidth=2; circle(x,y,r+8); ctx.stroke(); }
 
-    if (birdImgReady) {
-      const size = r * 3.2; // visual size scales with powerups
-      const tilt = clamp(state.birdV * 0.035, -0.45, 0.55);
-      ctx.save();
-      ctx.translate(x, y);
-      ctx.rotate(tilt);
-      ctx.drawImage(birdImg, -size/2, -size/2, size, size);
-      ctx.restore();
-    } else {
-      // fallback drawn bird
-      ctx.fillStyle='#3FA9F5'; ctx.strokeStyle='#D8F1FF'; ctx.lineWidth=1;
-      ctx.beginPath(); ctx.moveTo(x-r-2,y-2); ctx.lineTo(x-r-14,y-10); ctx.lineTo(x-r-10,y+1); ctx.closePath(); ctx.fill(); ctx.stroke();
-      ctx.fillStyle='#4FC3F7'; ctx.strokeStyle='#EAF8FF'; ctx.lineWidth=2;
-      ctx.beginPath(); ctx.ellipse(x+1,y,r+5,r-1,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
-      ctx.fillStyle='#BFEFFF'; ctx.beginPath(); ctx.ellipse(x+4,y+4,r-4,r-6,0,0,Math.PI*2); ctx.fill();
-      ctx.fillStyle='white'; ctx.strokeStyle='#D8F1FF'; circle(x+10,y-4,5); ctx.fill(); ctx.stroke();
-      ctx.fillStyle='#1A1A1A'; circle(x+11,y-4,2); ctx.fill();
-      ctx.fillStyle='#FFB74D'; ctx.strokeStyle='#FFE0A8'; ctx.beginPath(); ctx.moveTo(x+r+4,y-3); ctx.lineTo(x+r+16,y+1); ctx.lineTo(x+r+4,y+4); ctx.closePath(); ctx.fill(); ctx.stroke();
-    }
+    // classic 2D flappy-style yellow bird
+    const tilt = clamp(state.birdV * 0.02, -0.35, 0.45);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(tilt);
+    ctx.lineWidth = 2;
+
+    // tail feathers
+    ctx.fillStyle='#F2A900'; ctx.strokeStyle='#2E2A1A';
+    ctx.beginPath();
+    ctx.moveTo(-r-2, -2); ctx.lineTo(-r-13, -7); ctx.lineTo(-r-11, 0);
+    ctx.lineTo(-r-13, 7); ctx.lineTo(-r-2, 4);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+
+    // body
+    ctx.fillStyle='#FFE14D'; ctx.strokeStyle='#2E2A1A';
+    ctx.beginPath(); ctx.ellipse(0, 0, r+4, r-1, 0, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+
+    // belly (lighter)
+    ctx.fillStyle='#FFF7C2';
+    ctx.beginPath(); ctx.ellipse(2, 5, r-4, r-7, 0, 0, Math.PI*2); ctx.fill();
+
+    // wing (flaps)
+    const flap = Math.sin(state.t*12) * 4;
+    ctx.fillStyle='#F8C93B'; ctx.strokeStyle='#2E2A1A'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.ellipse(-3, 3 + flap*0.3, 8, 5, -0.25, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+
+    // eye (white + black pupil)
+    ctx.fillStyle='#fff'; ctx.strokeStyle='#2E2A1A'; ctx.lineWidth=1.5;
+    circle(7, -5, 4.5); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#111';
+    circle(8.5, -5, 2); ctx.fill();
+    ctx.fillStyle='#fff'; circle(9.3, -5.8, 0.8); ctx.fill();
+
+    // beak (orange, two-tone)
+    ctx.fillStyle='#FF9F1C'; ctx.strokeStyle='#2E2A1A'; ctx.lineWidth=1.5;
+    ctx.beginPath();
+    ctx.moveTo(r+1, -3); ctx.lineTo(r+13, 0); ctx.lineTo(r+1, 2);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#F07800';
+    ctx.beginPath();
+    ctx.moveTo(r+1, 1); ctx.lineTo(r+11, 2); ctx.lineTo(r+1, 5);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+
+    ctx.restore();
   }
 
   function drawHUD(){
@@ -1069,7 +1220,7 @@
       ctx.textAlign='left';
     }
 
-    if (!state.started) drawBox('FLAPPY.CODE', 'Space / Click / لمس = بدء\nاسحب بإصبعك لتحريك العصفور (سلس)\nS = درع | P = إيقاف | D = صعوبة\nLevel 1 (0-24): أنابيب + مفاجآت\nLevel 2 (25-49): درون + ليزر\nLevel 3 (50+): عصور زمنية + وحش نهائي');
+    if (!state.started) drawBox('FLAPPY.CODE', 'Space / Click / لمس = بدء\nاسحب بإصبعك لتحريك العصفور (سلس)\nS = درع | P = إيقاف | D = صعوبة\nLevel 1 (0-39): أنابيب دائرية\nLevel 2 (40-89): ليزر من كل مكان\nLevel 3 (90-149): عصور زمنية\n150: وحش العنكبوت (اضغط لإطلاق النار)');
     else if (state.paused) drawBox('PAUSED', 'اضغط P أو Space للمتابعة');
     else if (state.gameOver) {
       ctx.fillStyle='rgba(5,8,20,0.55)'; ctx.fillRect(0,0,W,H);
